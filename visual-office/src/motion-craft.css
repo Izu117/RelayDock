@@ -1,0 +1,38 @@
+/*
+ * Page-wide micro-motions: composer enter, tactile button press, segmented controls, a new event's one-shot highlight.
+ * Static by default. They run only when the system allows motion, or when the page's "Turn beams on" opt-in is on
+ * (:root[data-motion-override="true"], motion-pref.ts). Both blocks below hold the same rules. Only opacity, transform and
+ * colours animate (no blur, no layout), and nothing moves on hover.
+ */
+:root { --event-flash:rgb(40 91 70 / 14%); }
+:root[data-theme="dark"] { --event-flash:rgb(52 211 153 / 16%); }
+
+@keyframes neon-composer-in { from { opacity:0; transform:translateY(6px) scale(0.975); } to { opacity:1; transform:none; } }
+@keyframes neon-composer-backdrop-in { from { opacity:0; } to { opacity:1; } }
+@keyframes board-event-flash { 0% { background-color:var(--event-flash); } 100% { background-color:transparent; } }
+
+@media (prefers-reduced-motion: no-preference) {
+  :root .neon-composer[open] { animation:neon-composer-in 160ms cubic-bezier(0.22, 1, 0.36, 1); }
+  :root .neon-composer[open]::backdrop { animation:neon-composer-backdrop-in 140ms ease-out; }
+  :root :is(.neon-composer-trigger, .board-copy, .board-copy-ico, .board-copy-check, .board-copy-check path, .board-theme-ico, .board-conn-ring, .board-gates, .flow-demo, .flow-motion-toggle, .flow-active-filter, .flow-switch, .flow-switch-thumb, .flow-stage-step, .flow-quiet-chip, .neon-composer-chip, .neon-composer button, .board-kpi-tile, .board-live, .board-live-sheen, .board-lane-chip, .board-stat-lane, .board-filter-input, .board-filter-clear, .board-live-rail > span, .board-spark-bar, .board-tech-summary, .board-brain-more > summary) {
+    transition:transform 90ms cubic-bezier(0.22, 1, 0.36, 1), opacity 140ms cubic-bezier(0.22, 1, 0.36, 1), stroke-dashoffset 180ms cubic-bezier(0.22, 1, 0.36, 1), background-position 150ms cubic-bezier(0.22, 1, 0.36, 1), background-color 120ms ease-out, border-color 120ms ease-out, color 120ms ease-out;
+  }
+  :root :is(.neon-composer-trigger, .board-copy, .board-gates, .flow-demo, .flow-motion-toggle, .flow-active-filter, .flow-quiet-chip, .neon-composer-chip, .neon-composer button):active:not(:disabled) { transform:scale(0.97); }
+  :root :is(.board-views, .board-theme) button {
+    transition:background-color 150ms cubic-bezier(0.22, 1, 0.36, 1), border-color 150ms ease-out, color 150ms ease-out, transform 90ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  :root :is(.board-views, .board-theme) button:active:not(:disabled) { transform:scale(0.98); }
+  :root .board-event-list button[data-fresh="true"] { animation:board-event-flash 450ms ease-out 1; }
+}
+
+:root[data-motion-override="true"] .neon-composer[open] { animation:neon-composer-in 160ms cubic-bezier(0.22, 1, 0.36, 1); }
+:root[data-motion-override="true"] .neon-composer[open]::backdrop { animation:neon-composer-backdrop-in 140ms ease-out; }
+:root[data-motion-override="true"] :is(.neon-composer-trigger, .board-copy, .board-copy-ico, .board-copy-check, .board-copy-check path, .board-theme-ico, .board-conn-ring, .board-gates, .flow-demo, .flow-motion-toggle, .flow-active-filter, .flow-switch, .flow-switch-thumb, .flow-stage-step, .flow-quiet-chip, .neon-composer-chip, .neon-composer button, .board-kpi-tile, .board-live, .board-live-sheen, .board-lane-chip, .board-stat-lane, .board-filter-input, .board-filter-clear, .board-live-rail > span, .board-spark-bar, .board-tech-summary, .board-brain-more > summary) {
+  transition:transform 90ms cubic-bezier(0.22, 1, 0.36, 1), opacity 140ms cubic-bezier(0.22, 1, 0.36, 1), stroke-dashoffset 180ms cubic-bezier(0.22, 1, 0.36, 1), background-position 150ms cubic-bezier(0.22, 1, 0.36, 1), background-color 120ms ease-out, border-color 120ms ease-out, color 120ms ease-out;
+}
+:root[data-motion-override="true"] :is(.neon-composer-trigger, .board-copy, .board-gates, .flow-demo, .flow-motion-toggle, .flow-active-filter, .flow-quiet-chip, .neon-composer-chip, .neon-composer button):active:not(:disabled) { transform:scale(0.97); }
+:root[data-motion-override="true"] :is(.board-views, .board-theme) button {
+  transition:background-color 150ms cubic-bezier(0.22, 1, 0.36, 1), border-color 150ms ease-out, color 150ms ease-out, transform 90ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+:root[data-motion-override="true"] :is(.board-views, .board-theme) button:active:not(:disabled) { transform:scale(0.98); }
+:root[data-motion-override="true"] .board-event-list button[data-fresh="true"] { animation:board-event-flash 450ms ease-out 1; }

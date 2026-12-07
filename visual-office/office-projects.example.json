@@ -1,0 +1,9 @@
+{
+  "$comment": "Optional. Copy to office-projects.json and use absolute local paths. Set replaceDefaults to false to include projects from the configured Shared Brain index. Remove sharedBrainRoot, brain and hygieneCheckout if unused.",
+  "replaceDefaults": true,
+  "sharedBrainRoot": "C:\\Workspaces\\brain-fixture",
+  "projects": [
+    { "id": "my-app", "name": "My App", "root": "C:\\Workspaces\\my-app", "brain": "My-App", "hygieneCheckout": "C:\\Workspaces\\my-app-review" },
+    { "id": "my-api", "name": "My API", "root": "C:\\Workspaces\\my-api" }
+  ]
+}

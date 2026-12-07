@@ -1,0 +1,16 @@
+{
+  "$comment": "Copy to office-apps.json and replace these example paths with local paths.",
+  "apps": [
+    {
+      "id": "local-api",
+      "name": "Local API Server",
+      "subtitle": "127.0.0.1:8000",
+      "icon": "C:\\Projects\\my-api\\assets\\tray-icon.png",
+      "exe": "C:\\Tools\\python\\python.exe",
+      "args": ["-u", "-m", "http.server", "8000", "--bind", "127.0.0.1"],
+      "cwd": "C:\\Projects\\my-api",
+      "port": 8000,
+      "url": "http://127.0.0.1:8000/"
+    }
+  ]
+}

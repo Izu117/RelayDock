@@ -1,0 +1,12 @@
+{
+  "name": "relaydock",
+  "private": true,
+  "scripts": {
+    "start": "npm --prefix visual-office run dev",
+    "dev": "npm --prefix visual-office run dev",
+    "build": "npm --prefix visual-office run build",
+    "typecheck": "npm --prefix visual-office run typecheck",
+    "test": "npm --prefix visual-office test",
+    "install:web": "npm --prefix visual-office ci --ignore-scripts"
+  }
+}

@@ -1,0 +1,23 @@
+__pycache__/
+*.py[cod]
+.venv/
+node_modules/
+visual-office/dist/
+visual-office/office-projects.json
+visual-office/office-apps.json
+graphify-out/
+.env*
+*.key
+*.pem
+*.pfx
+*.sqlite*
+*.db*
+runs/
+.phase2-checks/
+*.log
+
+# Local agent workflow overrides
+AGENTS.md
+CLAUDE.md
+docs/AI_WORKFLOW.md
+.claude/commands/delegate-code.md

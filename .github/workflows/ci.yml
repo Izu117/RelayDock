@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify-windows:
+    name: Verify (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: visual-office/package-lock.json
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install visual-office dependencies (scripts disabled)
+        run: npm --prefix visual-office ci --ignore-scripts
+
+      - name: Typecheck
+        run: npm --prefix visual-office run typecheck
+
+      - name: Build production bundle
+        run: npm --prefix visual-office run build
+
+      - name: Run Node test suite
+        run: npm --prefix visual-office test
+
+      - name: Run Python Windows Job tests
+        run: python -B -m unittest discover -s tests -v
+
+      - name: Build & self-test RelayDock.exe
+        shell: pwsh
+        run: |
+          $tmpExe = Join-Path $env:RUNNER_TEMP 'RelayDock-ci.exe'
+          .\visual-office\tray\Build-RelayDock.ps1 -OutputPath $tmpExe
+          $size = (Get-Item $tmpExe).Length
+          Write-Host "RelayDock.exe size: $size bytes"
+          if ($size -ge 350KB) { throw "RelayDock.exe is $size bytes (limit 350 KB)" }
+          $out = & $tmpExe --self-test | Out-String
+          Write-Host $out
+          if ($LASTEXITCODE -ne 0) { throw "--self-test exited with $LASTEXITCODE" }
+          if ($out -notmatch 'PASS') { throw "--self-test did not report PASS" }
+
+  verify-linux:
+    name: Verify (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: visual-office/package-lock.json
+
+      - name: Install visual-office dependencies (scripts disabled)
+        run: npm --prefix visual-office ci --ignore-scripts
+
+      - name: Typecheck
+        run: npm --prefix visual-office run typecheck
+
+      - name: Build production bundle
+        run: npm --prefix visual-office run build
+
+      - name: Run Node test suite
+        run: npm --prefix visual-office test

@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>RelayDock Icon</title>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="#0F1B18"/>
+  <path fill="#34D399" d="M 140 52 H 84 C 66.327 52 52 66.327 52 84 V 172 C 52 189.673 66.327 204 84 204 H 172 C 189.673 204 204 189.673 204 172 V 116 H 176 V 172 C 176 174.209 174.209 176 172 176 H 84 C 81.791 176 80 174.209 80 172 V 84 C 80 81.791 81.791 80 84 80 H 140 Z"/>
+  <circle cx="128" cy="128" r="24" fill="#ECF7F2"/>
+  <circle cx="186" cy="70" r="22" fill="#34D399"/>
+</svg>

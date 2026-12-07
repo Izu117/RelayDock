@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f4f1e8">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 256 256'%3E%3Crect x='8' y='8' width='240' height='240' rx='56' fill='%230F1B18'/%3E%3Cpath fill='%2334D399' d='M 140 52 H 84 C 66.327 52 52 66.327 52 84 V 172 C 52 189.673 66.327 204 84 204 H 172 C 189.673 204 204 189.673 204 172 V 116 H 176 V 172 C 176 174.209 174.209 176 172 176 H 84 C 81.791 176 80 174.209 80 172 V 84 C 80 81.791 81.791 80 84 80 H 140 Z'/%3E%3Ccircle cx='128' cy='128' r='24' fill='%23ECF7F2'/%3E%3Ccircle cx='186' cy='70' r='22' fill='%2334D399'/%3E%3C/svg%3E">
+  <title>RelayDock — Agent Telemetry &amp; Signal Flow Map</title>
+</head>
+<body>
+  <template id="runner-page">
+    <header class="office-header">
+      <a class="office-brand" href="./"><span class="office-mark" aria-hidden="true"></span>RelayDock</a>
+    </header>
+    <main class="office-shell runner-shell">
+      <div class="office-heading"><h1>Background Codex Runner</h1></div>
+      <section id="runner-card" class="runner-card" aria-label="Background Codex Runner" hidden>
+        <label for="runner-timeout">Timeout (seconds)</label>
+        <input id="runner-timeout" type="number" min="1" max="300" value="60">
+        <button id="runner-review" type="button">Review approval</button>
+        <p id="runner-state" role="status"></p>
+        <div id="runner-approval" hidden>
+          <p id="runner-target"></p>
+          <textarea id="runner-contract" rows="8" readonly aria-label="Task contract"></textarea>
+          <div class="runner-actions">
+            <button id="runner-approve" type="button">Approve &amp; run</button>
+            <button id="runner-reject" type="button">Reject</button>
+          </div>
+        </div>
+        <button id="runner-stop" type="button" hidden>Stop task</button>
+      </section>
+    </main>
+  </template>
+  <script type="module" src="/src/entry.ts"></script>
+</body>
+</html>

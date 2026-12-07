@@ -1,0 +1,405 @@
+/* Signal Flow Map (/?view=map). Same paper/ink palette as the board; Neon is brass, Claude emerald, Codex steel. Hover and
+   selection change colour and opacity only (no transform, no stroke-width change), so nothing moves or resizes.
+   Glow is optical: wide translucent strokes under and along the trace, never a blur filter. */
+.office-board {
+  --neon:#9b6b2f; --neon-hi:#d49a2a; --claude:#285b46; --claude-hi:#3ab26a; --codex:#354f64; --codex-hi:#5b7f9c;
+  --neon-ink:var(--neon); --claude-ink:var(--claude); --codex-ink:var(--codex); --halo:.15;
+  --neon-core:var(--neon-hi); --claude-core:var(--claude-hi); --codex-core:var(--codex-hi); --beam-glow:.16;
+  --iso-front:#dbd7c6; --iso-side:#ccc7b3; --iso-drop:rgb(24 56 48 / 12%); --iso-bevel:rgb(255 255 255 / 85%);
+  --iso-stage-shadow:inset 0 1px 0 rgb(255 255 255 / 70%), 0 3px 0 #c7c3b2, 0 8px 18px -8px rgb(24 56 48 / 16%);
+}
+/* Dark telemetry: brass, emerald and steel on deep forest-slate. Running text uses the bright tones for AA contrast; the
+   beam core is a near-white tint of each hue. */
+:root[data-theme="dark"] .office-board {
+  --neon:#d49a2a; --neon-hi:#f5b841; --claude:#2d8a64; --claude-hi:#34d399; --codex:#4b7da8; --codex-hi:#60a5fa;
+  --neon-ink:var(--neon-hi); --claude-ink:var(--claude-hi); --codex-ink:var(--codex-hi); --halo:.24;
+  --neon-core:#fff3d6; --claude-core:#e3fff2; --codex-core:#e6f1ff; --beam-glow:.24;
+  --iso-front:#0a100e; --iso-side:#070b0a; --iso-drop:rgb(0 0 0 / 50%); --iso-bevel:rgb(231 240 235 / 11%);
+  --iso-stage-shadow:inset 0 1px 0 rgb(231 240 235 / 7%), 0 3px 0 #070b0a, 0 12px 24px -10px rgb(0 0 0 / 60%);
+}
+/* Per-agent hue for a link and its pill. */
+.flow-link[data-from="neon"], .flow-pill[data-from="neon"] { --hue:var(--neon); --hue-hi:var(--neon-hi); --core:var(--neon-core); }
+.flow-link[data-from="claude"], .flow-pill[data-from="claude"] { --hue:var(--claude); --hue-hi:var(--claude-hi); --core:var(--claude-core); }
+.flow-link[data-from="codex"], .flow-pill[data-from="codex"] { --hue:var(--codex); --hue-hi:var(--codex-hi); --core:var(--codex-core); }
+/* Dynamic lanes (non-sol Codex models, office-agents.json CLIs): five fixed slots, sorted by lane id. Cyan, rose, lime, sky
+   and teal: distinct from brass, emerald and steel, and never purple. Light tones are the deeper -700/-600 steps for AA text
+   on paper; dark uses the bright -400 steps with a near-white core, like the core agents. */
+.office-board {
+  --cyan:#0e7490; --cyan-hi:#0891b2; --rose:#be123c; --rose-hi:#e11d48; --lime:#3f6a0b; --lime-hi:#65a30d;
+  --sky:#0369a1; --sky-hi:#0284c7; --teal:#0f766e; --teal-hi:#0d9488;
+}
+:root[data-theme="dark"] .office-board {
+  --cyan:#0891b2; --cyan-hi:#22d3ee; --rose:#e11d48; --rose-hi:#fb7185; --lime:#65a30d; --lime-hi:#a3e635;
+  --sky:#0284c7; --sky-hi:#38bdf8; --teal:#0d9488; --teal-hi:#2dd4bf;
+  --cyan-core:#e0fbff; --rose-core:#fff0f2; --lime-core:#f4ffe0; --sky-core:#e6f6ff; --teal-core:#e0fffa;
+}
+[data-slot="0"] { --lane:var(--cyan); --lane-hi:var(--cyan-hi); --lane-core:var(--cyan-core, var(--cyan-hi)); }
+[data-slot="1"] { --lane:var(--rose); --lane-hi:var(--rose-hi); --lane-core:var(--rose-core, var(--rose-hi)); }
+[data-slot="2"] { --lane:var(--lime); --lane-hi:var(--lime-hi); --lane-core:var(--lime-core, var(--lime-hi)); }
+[data-slot="3"] { --lane:var(--sky); --lane-hi:var(--sky-hi); --lane-core:var(--sky-core, var(--sky-hi)); }
+[data-slot="4"] { --lane:var(--teal); --lane-hi:var(--teal-hi); --lane-core:var(--teal-core, var(--teal-hi)); }
+.flow-link[data-slot], .flow-pill[data-slot] { --hue:var(--lane); --hue-hi:var(--lane-hi); --core:var(--lane-core); }
+/* A run past the watchdog turns its whole link amber; declared after the agent hues so it wins. */
+.flow-link[data-watchdog="true"] { --hue:var(--amber); --hue-hi:var(--neon-hi); --core:var(--neon-core); }
+
+/* Which layout shows. The detail panel is the same element in both. */
+.board-layout[data-view="board"] > .flow-map { display:none; }
+.board-layout[data-view="map"] > nav, .board-layout[data-view="map"] > .board-center { display:none; }
+.board-layout[data-view="map"] { grid-template-columns:minmax(0, 1fr) 372px; }
+/* Map view: tighter vertical chrome so eight projects fit above the fold at 1440 × 900. */
+.board-layout[data-view="map"] { margin-top:10px; padding-top:10px; }
+.flow-map { min-width:0; }
+.flow-map h2 { margin-bottom:6px; }
+
+.flow-toolbar { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px 12px; margin-bottom:7px; }
+.flow-summary { display:inline-flex; align-items:center; gap:8px; padding:4px 13px; border:1px solid var(--rule); border-radius:999px; background:var(--surface); font-size:13.5px; font-variant-numeric:tabular-nums; }
+.flow-summary i { width:9px; height:9px; border-radius:50%; background:var(--idle); }
+.flow-summary[data-state="connected"] i { background:var(--claude-hi); }
+.flow-summary[data-state="stale"] i, .flow-summary[data-state="unavailable"] i { background:var(--neon-hi); }
+.flow-summary[data-state="demo"] i { background:var(--neon-hi); box-shadow:0 0 0 2px var(--warn-bg), 0 0 0 3px var(--neon-hi); }
+.flow-demo, .flow-motion-toggle, .flow-active-filter { min-height:30px; padding:3px 12px; border:1px solid var(--rule); border-radius:6px; background:var(--surface); color:var(--quiet); font-size:13.5px; }
+/* Two classes, so the size beats the board's `button { font:inherit }`. */
+.flow-toolbar .flow-demo, .flow-toolbar .flow-motion-toggle, .flow-toolbar .flow-active-filter { font-size:13.5px; }
+/* Pushes the two view buttons to the right edge whether or not the motion controls are shown. */
+.flow-active-filter { margin-inline-start:auto; display:inline-flex; align-items:center; gap:7px; }
+/* A real thumb element (crisp at fractional DPI); office-board.css moves it across when pressed. */
+.flow-switch { position:relative; width:22px; height:12px; flex:none; border:1px solid var(--line-strong); border-radius:999px; background-color:var(--paper); color:var(--quiet); }
+.flow-switch-thumb { position:absolute; top:1px; left:1px; width:8px; height:8px; border-radius:50%; background:currentColor; }
+.flow-active-filter[aria-pressed="true"] .flow-switch { border-color:var(--claude); background-color:var(--claude); color:var(--surface); }
+/* Forced colours repaint ordinary backgrounds, so the thumb takes system colours to stay visible. */
+@media (forced-colors: active) {
+  .flow-switch-thumb { background:CanvasText; }
+  .flow-active-filter[aria-pressed="true"] .flow-switch-thumb { background:Highlight; }
+}
+.flow-demo:hover, .flow-motion-toggle:hover, :where(.flow-active-filter):hover { color:var(--ink); border-color:var(--line-strong); }
+.flow-demo[aria-pressed="true"], .flow-motion-toggle[aria-pressed="true"] { background:var(--warn-bg); border-color:var(--neon-hi); color:var(--amber); }
+.flow-active-filter[aria-pressed="true"] { background:var(--active); border-color:var(--claude); color:var(--ink); }
+/* The system turned animation off: the opt-in is offered as a warm invitation. */
+.flow-motion-controls:not([hidden]) .flow-motion-toggle[aria-pressed="false"] { border-color:var(--amber); background:var(--warn-bg); color:var(--amber); font-weight:600; }
+.flow-banner { padding:7px 13px; border:1px solid var(--warn-rule); border-left:4px solid var(--neon-hi); border-radius:5px; background:var(--warn-bg); color:var(--amber); font-size:14px; font-weight:600; }
+/* Two classes, so the gap survives the board's `p { margin:0 }`. */
+.flow-map .flow-banner { margin-bottom:10px; }
+.flow-banner[hidden] { display:none; }
+/* The note wraps inside its own share, so the two view buttons stay together on the first row. */
+.flow-motion-controls { display:flex; flex:1 1 260px; min-width:0; align-items:center; gap:6px 10px; margin-inline-end:auto; }
+.flow-motion-controls .flow-motion-toggle { flex:none; }
+.flow-motion-controls[hidden] { display:none; }
+.flow-motion-note { color:var(--quiet); font-size:12.5px; }
+/* Lanes beyond the five drawn ones. */
+.flow-overflow { padding:3px 10px; border:1px dashed var(--line-strong); border-radius:999px; background:var(--surface); color:var(--quiet); font-size:12.5px; font-weight:650; font-variant-numeric:tabular-nums; }
+.flow-overflow[hidden] { display:none; }
+.flow-overflow:focus-visible { outline:2px solid var(--focus); outline-offset:2px; }
+.flow-overflow-badge rect { fill:var(--surface); stroke:var(--node-rule); stroke-width:1.5; stroke-dasharray:4 3; }
+.flow-overflow-badge text { fill:var(--quiet); font-size:13px; font-weight:650; font-variant-numeric:tabular-nums; }
+
+/* Live 4-stage blueprint step rail above the stage. */
+.flow-step-rail { display:grid; grid-template-columns:repeat(4, minmax(0, 1fr)); gap:7px; margin:0 0 7px; padding:0; list-style:none; }
+.flow-stage-step { display:flex; align-items:center; gap:8px; min-width:0; padding:4px 9px; border:1px solid var(--rule); border-left:3px solid var(--line-strong); border-radius:7px; background:var(--surface); box-shadow:var(--shadow-key); }
+.flow-stage-step[data-stage-state="active"] { border-color:var(--line-live); border-left-color:var(--claude-hi); background:var(--active); }
+/* Healthy and steady: the neutral surface, with only the edge and index in green, so live work and warnings stand out. */
+.flow-stage-step[data-stage-state="ok"] { border-left-color:var(--claude-hi); }
+.flow-stage-step[data-stage-state="ok"] .flow-stage-idx { border-color:var(--line-live); color:var(--claude-ink); }
+.flow-stage-step[data-stage-state="warn"] { border-color:var(--warn-rule); border-left-color:var(--neon-hi); background:var(--warn-bg); }
+.flow-stage-step[data-stage-state="unknown"] { border-style:dashed; border-left-style:solid; border-left-color:var(--stale); }
+.flow-stage-idx { flex:none; font-family:Consolas, "Cascadia Mono", monospace; font-size:11px; font-weight:700; color:var(--quiet); padding:1px 5px; border:1px solid var(--rule); border-radius:4px; background:var(--paper); font-variant-numeric:tabular-nums; }
+.flow-stage-step[data-stage-state="active"] .flow-stage-idx { border-color:var(--line-live); color:var(--claude-ink); }
+.flow-stage-step[data-stage-state="warn"] .flow-stage-idx { border-color:var(--warn-rule); color:var(--amber); }
+.flow-stage-meta { display:grid; min-width:0; gap:1px; }
+.flow-stage-label { color:var(--quiet); font-size:11px; font-weight:650; letter-spacing:.04em; text-transform:uppercase; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.flow-stage-val { color:var(--ink); font-size:12.5px; font-weight:650; line-height:1.25; font-variant-numeric:tabular-nums; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.flow-stage-step[data-stage-state="active"] .flow-stage-val { color:var(--claude-ink); }
+.flow-stage-step[data-stage-state="warn"] .flow-stage-val { color:var(--amber); }
+.flow-stage-step[data-stage-state="unknown"] .flow-stage-val { color:var(--quiet); }
+
+/* Blueprint 2.5D stage + 4-column aligned blueprint header bar. */
+.flow-stage { padding:6px 8px; border:1px solid var(--rule); border-radius:9px; background:var(--paper); box-shadow:var(--iso-stage-shadow); }
+/* Header and canvas share this frame, so the four column headers stay aligned with the canvas at any width. From 761px up the frame
+   is capped by viewport height (--flow-aspect = viewBox width / height): six projects stay full width, eight fit at 1440 × 900,
+   and a tall dynamic-lane map narrows rather than overflowing the viewport height (no width floor). */
+.flow-stage-frame { min-width:0; }
+@media (min-width:761px) {
+  .flow-stage-frame { width:100%; max-width:min(100%, calc((100vh - 270px) * var(--flow-aspect, 1.903))); margin-inline:auto; }
+}
+.flow-stage-head { display:grid; grid-template-columns:27.97% 44.07% 9.00% 18.96%; align-items:center; padding:0 0 4px; margin-bottom:2px; border-bottom:1px solid var(--rule); color:var(--quiet); font-family:Consolas, "Cascadia Mono", monospace; font-size:11px; font-weight:700; letter-spacing:.08em; text-transform:uppercase; }
+.flow-col-hdr { min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.flow-col-hdr[data-col="coord"] { padding-left:2.03%; }
+.flow-col-hdr[data-col="gates"] { text-align:right; padding-right:14px; border-right:1px solid var(--rule); }
+.flow-col-hdr[data-col="projects"] { padding-left:10px; }
+.flow-svg { display:block; width:100%; height:auto; border-radius:4px; background:var(--surface); font-family:"Segoe UI", sans-serif; }
+.flow-svg [hidden] { display:none; }
+.flow-grid-line { fill:none; stroke:var(--grid-line); stroke-width:.6; }
+.flow-grid-dot { fill:var(--grid-dot); }
+
+/* Conduits. A paper-coloured bed under each trace gives crossings a bridged, drafted look. The SVG paints all
+   conduits before the luminous paths so a shared bed cannot cover a beam. */
+.flow-bed { fill:none; stroke:var(--surface); stroke-width:5; }
+.flow-trace { fill:none; stroke:var(--hue, var(--ink)); stroke-width:1; stroke-linecap:round; stroke-linejoin:round; }
+.flow-link { opacity:.055; }
+.flow-link[data-state="recent"] { opacity:.52; }
+.flow-link[data-state="recent"] .flow-trace { stroke-width:1.5; }
+.flow-link[data-state="running"] { opacity:1; }
+.flow-link[data-state="running"] .flow-trace { stroke-width:2; }
+/* Halo: always present, visible only on a running trace or a lit (spotlit, not quiet) one. */
+.flow-halo { fill:none; stroke:var(--hue-hi, var(--ink)); stroke-width:8; stroke-linecap:round; stroke-linejoin:round; opacity:0; }
+.flow-link[data-state="running"] .flow-halo, .flow-link[data-lit]:not([data-state="quiet"]) .flow-halo { opacity:var(--halo); }
+.flow-link[data-hot] { opacity:1; }
+.flow-link[data-state="quiet"][data-hot] { opacity:.6; }
+.flow-svg[data-focus] .flow-link { opacity:.14; }
+.flow-svg[data-focus] .flow-link[data-lit] { opacity:1; }
+/* An unrelated quiet route never gets brighter than at rest just because something else is spotlit. */
+.flow-svg[data-focus] .flow-link[data-state="quiet"] { opacity:.055; }
+.flow-svg[data-focus] .flow-link[data-lit][data-state="quiet"] { opacity:.55; }
+/* "Running only": quiet routes disappear (spotlit or not), recent ones and quiet projects step back. */
+.flow-svg[data-active-only="true"] .flow-link[data-state="quiet"] { opacity:0; pointer-events:none; }
+.flow-svg[data-active-only="true"][data-focus] .flow-link[data-state="quiet"] { opacity:0; }
+.flow-svg[data-active-only="true"] .flow-link[data-state="recent"] { opacity:.28; }
+.flow-svg[data-active-only="true"][data-focus] .flow-link[data-lit][data-state="recent"] { opacity:.8; }
+/* A quiet project steps back through its chrome and a muted name; its text is never faded, so it stays AA. */
+.flow-svg[data-active-only="true"] .flow-node[data-kind="project"][data-tone="quiet"] :is(.flow-node-box, .flow-node-accent, .flow-node-lamp) { opacity:.42; }
+.flow-svg[data-active-only="true"] .flow-node[data-kind="project"][data-tone="quiet"] .flow-node-name { fill:var(--quiet); }
+.flow-svg[data-active-only="true"] .flow-node[data-kind="project"][data-tone="quiet"]:is(:hover, :focus-visible, [aria-pressed="true"]) :is(.flow-node-box, .flow-node-accent, .flow-node-lamp) { opacity:1; }
+.flow-svg[data-active-only="true"] .flow-node[data-kind="project"][data-tone="quiet"]:is(:hover, :focus-visible, [aria-pressed="true"]) .flow-node-name { fill:var(--ink); }
+.flow-svg[data-active-only="true"] .flow-node[data-kind="project"][data-tone="quiet"] :is(.flow-node-depth-b, .flow-node-depth-r, .flow-node-bevel, .flow-node-drop) { opacity:.35; }
+.flow-svg[data-active-only="true"] .flow-node[data-kind="project"][data-tone="quiet"]:is(:hover, :focus-visible, [aria-pressed="true"]) :is(.flow-node-depth-b, .flow-node-depth-r, .flow-node-bevel, .flow-node-drop) { opacity:1; }
+.flow-cards[data-active-only="true"] .flow-card[data-tone="quiet"] { display:none; }
+
+.flow-beams { pointer-events:none; }
+/* Light beam A → B: three stacked copies of the trace (pathLength 100) carry one 18-unit dash. The gap (200) is longer
+   than the path, so exactly one dash is ever on it; it enters fully before A and leaves fully past B, so the loop never
+   jumps. Hidden unless the link runs on connected or preview data and the map is shown with motion allowed. */
+.flow-beam { fill:none; stroke-linecap:round; stroke-linejoin:round; stroke-dasharray:18 200; stroke-dashoffset:20; display:none; pointer-events:none; }
+.flow-beam-glow { stroke:var(--hue-hi); stroke-width:14; opacity:var(--beam-glow); }
+.flow-beam-mid { stroke:var(--hue-hi); stroke-width:5; opacity:.85; }
+.flow-beam-core { stroke:var(--core); stroke-width:2.2; opacity:.96; }
+.flow-svg[data-motion="on"][data-connection="connected"] .flow-link[data-state="running"] .flow-beam,
+.flow-svg[data-motion="on"][data-connection="demo"] .flow-link[data-state="running"] .flow-beam { display:inline; }
+/* Fixed ports at A and B light up on a running link (static under reduced motion; B breathes when motion is allowed). */
+.flow-port { fill:var(--hue-hi); stroke:var(--surface); stroke-width:1.5; display:none; pointer-events:none; }
+.flow-svg[data-connection="connected"] .flow-link[data-state="running"] .flow-port,
+.flow-svg[data-connection="demo"] .flow-link[data-state="running"] .flow-port { display:inline; }
+.flow-svg[data-motion="on"] .flow-link[data-state="running"] .flow-beam { animation:flow-beam 2.2s linear infinite; }
+.flow-svg[data-motion="on"] .flow-link[data-hub="true"] .flow-beam { animation-duration:1.5s; }
+.flow-svg[data-motion="on"] .flow-link[data-state="running"] .flow-port-end { animation:flow-port 2.2s ease-in-out infinite; }
+.flow-svg[data-motion="on"] .flow-node[data-tone="running"] .flow-node-halo { animation:flow-halo 3.6s ease-in-out infinite; }
+@keyframes flow-beam { from { stroke-dashoffset:20; } to { stroke-dashoffset:-102; } }
+@keyframes flow-port { 50% { opacity:.4; } }
+@keyframes flow-halo { 50% { opacity:.12; } }
+@keyframes flow-node-trace { from { stroke-dashoffset:100; } to { stroke-dashoffset:0; } }
+@keyframes flow-bus-pulse { from { stroke-dashoffset:20; } to { stroke-dashoffset:-104; } }
+@keyframes flow-rail-sweep { from { stroke-dashoffset:34; } to { stroke-dashoffset:-100; } }
+@keyframes flow-return-dash { from { stroke-dashoffset:18; } to { stroke-dashoffset:0; } }
+@keyframes flow-diamond-pulse { 50% { opacity:.35; } }
+
+/* Architectural Dispatch Bus at x = 270. */
+.flow-bus { pointer-events:none; }
+.flow-bus-spine { stroke:var(--rule); stroke-width:2; stroke-linecap:round; }
+.flow-bus[data-bus-state="recent"] .flow-bus-spine { stroke:var(--neon); opacity:.65; }
+.flow-bus[data-bus-state="running"] .flow-bus-spine { stroke:var(--neon-hi); opacity:.85; }
+.flow-bus-node { fill:var(--surface); stroke:var(--line-strong); stroke-width:1.4; }
+.flow-bus[data-bus-state="quiet"] .flow-bus-node-mid { opacity:0; }
+.flow-bus[data-bus-state="running"] .flow-bus-node { fill:var(--neon-hi); stroke:var(--neon); }
+.flow-bus-tag rect { fill:var(--paper); stroke:var(--rule); stroke-width:1; }
+.flow-bus-tag text { fill:var(--quiet); font-family:Consolas, "Cascadia Mono", monospace; font-size:9.5px; font-weight:700; letter-spacing:.1em; }
+.flow-bus[data-bus-state="running"] .flow-bus-tag rect { fill:var(--warn-bg); stroke:var(--neon-hi); }
+.flow-bus[data-bus-state="running"] .flow-bus-tag text { fill:var(--amber); }
+.flow-bus-pulse { fill:none; stroke:var(--neon-core); stroke-width:2.5; stroke-linecap:round; stroke-dasharray:16 140; stroke-dashoffset:20; display:none; }
+.flow-svg[data-motion="on"][data-connection="connected"] .flow-bus[data-bus-state="running"] .flow-bus-pulse,
+.flow-svg[data-motion="on"][data-connection="demo"] .flow-bus[data-bus-state="running"] .flow-bus-pulse { display:inline; animation:flow-bus-pulse 1.9s linear infinite; }
+
+/* Diamond Gate column at x = 918 (all strokes & running dots >= 3:1 contrast in Light & Dark). */
+.flow-gates { pointer-events:none; }
+.flow-diamond-shape { fill:var(--surface); stroke:var(--dot); stroke-width:1.5; stroke-linejoin:round; }
+.flow-diamond-dot { fill:var(--claude-ink); display:none; }
+.flow-diamond-glyph { fill:var(--quiet); font-size:10.5px; font-weight:700; font-variant-numeric:tabular-nums; }
+.flow-diamond[data-gate-state="watchdog"] .flow-diamond-shape { fill:var(--warn-bg); stroke:var(--amber); stroke-width:1.8; }
+.flow-diamond[data-gate-state="watchdog"] .flow-diamond-glyph { fill:var(--amber); }
+.flow-diamond[data-gate-state="pending"] .flow-diamond-shape { fill:var(--warn-bg); stroke:var(--neon-hi); stroke-width:1.6; }
+.flow-diamond[data-gate-state="pending"] .flow-diamond-glyph { fill:var(--amber); }
+.flow-diamond[data-gate-state="running"] .flow-diamond-shape { fill:var(--active); stroke:var(--claude); stroke-width:1.6; }
+:root[data-theme="dark"] .flow-diamond[data-gate-state="running"] .flow-diamond-shape { stroke:var(--claude-hi); }
+.flow-diamond[data-gate-state="running"] .flow-diamond-dot { display:inline; }
+.flow-diamond[data-gate-state="clear"] .flow-diamond-shape { fill:var(--surface); stroke:var(--recent-rule); }
+.flow-diamond[data-gate-state="clear"] .flow-diamond-glyph { fill:var(--claude-ink); font-size:10px; }
+.flow-diamond[data-gate-state="unknown"] .flow-diamond-shape { stroke:var(--stale); stroke-dasharray:3 2; }
+.flow-svg[data-active-only="true"] .flow-diamond[data-gate-state="quiet"] { opacity:.42; }
+.flow-svg[data-active-only="true"] .flow-diamond[data-gate-state="quiet"][data-active="true"] { opacity:1; }
+.flow-svg[data-motion="on"] .flow-diamond[data-gate-state="running"] .flow-diamond-dot { animation:flow-diamond-pulse 2.2s ease-in-out infinite; }
+
+/* Targeted Watchdog return arc (Diamond Gate -> overdue lane). */
+.flow-returns { pointer-events:none; }
+.flow-return-path { fill:none; stroke:var(--amber); stroke-width:1.5; stroke-linecap:round; stroke-dasharray:5 4; opacity:.88; }
+.flow-return-arrow { fill:none; stroke:var(--amber); stroke-width:1.5; stroke-linecap:round; stroke-linejoin:round; opacity:.92; }
+:root[data-theme="dark"] .flow-return-path, :root[data-theme="dark"] .flow-return-arrow { stroke:var(--neon-hi); }
+.flow-svg[data-motion="on"] .flow-return:not([hidden]) .flow-return-path { animation:flow-return-dash 1.8s linear infinite; }
+
+/* Square Trace perimeter beam & live worker activity rail inside active nodes. */
+.flow-node-trace { fill:none; stroke:var(--claude-hi); stroke-width:2; stroke-linecap:round; stroke-dasharray:22 78; stroke-dashoffset:0; display:none; pointer-events:none; }
+.flow-node[data-id="neon"] .flow-node-trace { stroke:var(--neon-hi); }
+.flow-node[data-id="codex"] .flow-node-trace { stroke:var(--codex-hi); }
+.flow-node[data-slot] .flow-node-trace { stroke:var(--lane-hi); }
+.flow-node[data-watchdog="true"] .flow-node-trace { stroke:var(--amber); }
+:root[data-theme="dark"] .flow-node[data-watchdog="true"] .flow-node-trace { stroke:var(--neon-hi); }
+.flow-svg[data-motion="on"][data-connection="connected"] .flow-node[data-tone="running"] .flow-node-trace,
+.flow-svg[data-motion="on"][data-connection="demo"] .flow-node[data-tone="running"] .flow-node-trace { display:inline; animation:flow-node-trace 2.8s linear infinite; }
+
+.flow-node-rail { fill:var(--rule); display:none; pointer-events:none; }
+.flow-node-rail-fill { fill:none; stroke:var(--claude-hi); stroke-width:3; stroke-linecap:round; stroke-dasharray:34 100; stroke-dashoffset:10; display:none; pointer-events:none; }
+.flow-node[data-id="neon"] .flow-node-rail-fill { stroke:var(--neon-hi); }
+.flow-node[data-id="codex"] .flow-node-rail-fill { stroke:var(--codex-hi); }
+.flow-node[data-slot] .flow-node-rail-fill { stroke:var(--lane-hi); }
+.flow-node[data-watchdog="true"] .flow-node-rail-fill { stroke:var(--amber); }
+:root[data-theme="dark"] .flow-node[data-watchdog="true"] .flow-node-rail-fill { stroke:var(--neon-hi); }
+.flow-svg[data-connection="connected"] .flow-node[data-tone="running"] :is(.flow-node-rail, .flow-node-rail-fill),
+.flow-svg[data-connection="demo"] .flow-node[data-tone="running"] :is(.flow-node-rail, .flow-node-rail-fill) { display:inline; }
+.flow-svg[data-motion="on"] .flow-node[data-tone="running"] .flow-node-rail-fill { animation:flow-rail-sweep 2s linear infinite; }
+
+/* Reduced-motion guard sits AFTER every SVG animation rule and meets/exceeds (0,6,0) specificity so pure CSS always wins. */
+@media (prefers-reduced-motion: reduce) {
+  .flow-svg[data-motion="on"]:not([data-motion-override="true"]) .flow-link[data-state="running"] .flow-beam { display:none; }
+  .flow-svg[data-motion="on"]:not([data-motion-override="true"]) :is(.flow-link[data-state="running"], .flow-node[data-tone="running"]) :is(.flow-beam, .flow-port-end, .flow-node-halo) { animation:none; }
+  .flow-svg[data-motion="on"][data-connection]:not([data-motion-override="true"]) :is(.flow-node[data-tone="running"] .flow-node-trace, .flow-bus[data-bus-state="running"] .flow-bus-pulse) { display:none; }
+  .flow-svg[data-motion="on"][data-connection]:not([data-motion-override="true"]) :is(.flow-node[data-tone="running"] .flow-node-trace, .flow-bus[data-bus-state="running"] .flow-bus-pulse, .flow-node[data-tone="running"] .flow-node-rail-fill, .flow-return:not([hidden]) .flow-return-path, .flow-diamond[data-gate-state="running"] .flow-diamond-dot) { animation:none; }
+}
+
+/* Label pills alongside running traces: one line, fixed watcher labels capped by the renderer, with the elapsed time. A run past
+   the 5-minute watchdog turns the pill amber. */
+.flow-pill rect { fill:var(--surface); stroke:var(--hue-hi, var(--neon-hi)); stroke-width:1; }
+.flow-pill text { fill:var(--ink); font-size:11.5px; font-weight:600; font-variant-numeric:tabular-nums; }
+.flow-pill[data-watchdog="true"] rect { fill:var(--warn-bg); stroke:var(--amber); stroke-width:1.5; }
+.flow-pill[data-watchdog="true"] text { fill:var(--amber); }
+
+/* Nodes. */
+.flow-node { cursor:pointer; outline:none; }
+.flow-node-box { fill:var(--surface); stroke:var(--node-rule); stroke-width:1.5; }
+.flow-node-drop { fill:var(--iso-drop); pointer-events:none; }
+.flow-node-depth-b { fill:var(--iso-front); stroke:var(--node-rule); stroke-width:.9; stroke-linejoin:round; pointer-events:none; }
+.flow-node-depth-r { fill:var(--iso-side); stroke:var(--node-rule); stroke-width:.9; stroke-linejoin:round; pointer-events:none; }
+.flow-node-bevel { fill:none; stroke:var(--iso-bevel); stroke-width:1.2; stroke-linecap:round; pointer-events:none; }
+.flow-node-icon { fill:var(--quiet); pointer-events:none; }
+.flow-node[data-id="neon"] .flow-node-icon { fill:var(--neon-ink); }
+.flow-node[data-id="claude"] .flow-node-icon { fill:var(--claude-ink); }
+.flow-node[data-id="codex"] .flow-node-icon { fill:none; stroke:var(--codex-ink); stroke-width:1.35; stroke-linejoin:round; }
+.flow-node[data-slot] .flow-node-icon { fill:var(--lane); }
+:root[data-theme="dark"] .flow-node[data-slot] .flow-node-icon { fill:var(--lane-hi); }
+.flow-node[data-tone="running"] .flow-node-depth-b { stroke:var(--line-strong); }
+.flow-node[data-id="neon"][data-tone="running"] .flow-node-depth-b { stroke:var(--neon); }
+.flow-node[data-id="claude"][data-tone="running"] .flow-node-depth-b, .flow-node[data-kind="project"][data-tone="running"] .flow-node-depth-b { stroke:var(--claude); }
+.flow-node[data-id="codex"][data-tone="running"] .flow-node-depth-b { stroke:var(--codex); }
+.flow-node[data-slot][data-tone="running"] .flow-node-depth-b { stroke:var(--lane); }
+.flow-node:hover .flow-node-box { fill:var(--hover); stroke:var(--ink); }
+.flow-node:focus-visible .flow-node-box { stroke:var(--focus); stroke-dasharray:5 3; }
+.flow-node[aria-pressed="true"] .flow-node-box { fill:var(--active); stroke:var(--claude); }
+.flow-node[aria-pressed="true"] .flow-node-depth-b { stroke:var(--claude); }
+.flow-node[data-tone="unknown"] .flow-node-box { stroke-dasharray:4 3; }
+/* Running status ring: a fixed rect just outside the box; only its opacity breathes (motion allowed) or holds (reduced). */
+.flow-node-halo { fill:none; stroke:var(--claude-hi); stroke-width:2; opacity:0; pointer-events:none; }
+.flow-node[data-id="neon"] .flow-node-halo { stroke:var(--neon-hi); }
+.flow-node[data-id="codex"] .flow-node-halo { stroke:var(--codex-hi); }
+.flow-node[data-slot] .flow-node-halo { stroke:var(--lane-hi); }
+.flow-node[data-tone="running"] .flow-node-halo { opacity:.45; }
+.flow-node-name { fill:var(--ink); font-size:16px; font-weight:650; }
+.flow-node-role { fill:var(--quiet); font-size:11.5px; font-weight:650; letter-spacing:.08em; text-transform:uppercase; }
+.flow-node-status { fill:var(--quiet); font-size:13px; font-variant-numeric:tabular-nums; }
+.flow-node-focus { fill:var(--ink); font-size:12.5px; font-weight:600; font-variant-numeric:tabular-nums; }
+.flow-node[data-watchdog="true"] .flow-node-focus { fill:var(--amber); }
+.flow-node-bar { fill:var(--quiet); }
+.flow-node[data-id="neon"] .flow-node-bar { fill:var(--neon); }
+.flow-node[data-id="claude"] .flow-node-bar { fill:var(--claude); }
+.flow-node[data-id="codex"] .flow-node-bar { fill:var(--codex); }
+.flow-node[data-slot] .flow-node-bar { fill:var(--lane); }
+.flow-node[data-kind="agent"][data-tone="quiet"] .flow-node-bar, .flow-node[data-kind="agent"][data-tone="unknown"] .flow-node-bar { opacity:.35; }
+.flow-node[data-id="neon"][data-tone="running"] .flow-node-status { fill:var(--neon-ink); }
+.flow-node[data-id="claude"][data-tone="running"] .flow-node-status, .flow-node[data-kind="project"][data-tone="running"] .flow-node-status { fill:var(--claude-ink); }
+.flow-node[data-id="codex"][data-tone="running"] .flow-node-status { fill:var(--codex-ink); }
+/* Light theme: brass status text falls below AA on the hover and selected fills, so it takes the deeper amber. */
+:root:not([data-theme="dark"]) .flow-node[data-id="neon"][data-tone="running"] .flow-node-status { fill:var(--amber); }
+/* A running or recent agent lights its bar in the bright tone. */
+.flow-node[data-id="neon"]:is([data-tone="running"], [data-tone="recent"]) .flow-node-bar { fill:var(--neon-hi); }
+.flow-node[data-id="claude"]:is([data-tone="running"], [data-tone="recent"]) .flow-node-bar { fill:var(--claude-hi); }
+.flow-node[data-id="codex"]:is([data-tone="running"], [data-tone="recent"]) .flow-node-bar { fill:var(--codex-hi); }
+.flow-node[data-slot]:is([data-tone="running"], [data-tone="recent"]) .flow-node-bar { fill:var(--lane-hi); }
+/* Running projects per agent, in the card header. */
+.flow-agent-count rect { fill:var(--active); stroke:var(--line-strong); stroke-width:1; }
+.flow-agent-count text { fill:var(--ink); font-size:11.5px; font-weight:700; font-variant-numeric:tabular-nums; }
+/* Project tone bar, and one dot per agent running there. */
+.flow-node-accent { fill:var(--rule); pointer-events:none; }
+.flow-node[data-tone="running"] .flow-node-accent { fill:var(--green); }
+.flow-node[data-tone="recent"] .flow-node-accent { fill:var(--recent); }
+.flow-node[data-tone="unknown"] .flow-node-accent { fill:var(--stale); }
+.flow-project-dots circle { fill:var(--quiet); }
+.flow-project-dots circle[data-agent="neon"] { fill:var(--neon-hi); }
+.flow-project-dots circle[data-agent="claude"] { fill:var(--claude-hi); }
+.flow-project-dots circle[data-agent="codex"] { fill:var(--codex-hi); }
+.flow-project-dots circle[data-slot] { fill:var(--lane-hi); }
+/* Light: the deep lane tone reads on paper; dark: the bright one (same rule as the core inks). */
+.flow-node[data-slot][data-tone="running"] .flow-node-status { fill:var(--lane); }
+:root[data-theme="dark"] .flow-node[data-slot][data-tone="running"] .flow-node-status { fill:var(--lane-hi); }
+.flow-node-lamp { fill:transparent; stroke:var(--dot); stroke-width:1; }
+.flow-node[data-tone="running"] .flow-node-lamp { fill:var(--claude); stroke:var(--claude); }
+.flow-node[data-tone="recent"] .flow-node-lamp { fill:var(--recent); stroke:var(--recent-rule); }
+.flow-node[data-tone="unknown"] .flow-node-lamp { stroke:var(--stale); stroke-dasharray:2 2; }
+.flow-gate rect { fill:var(--warn-bg); stroke:var(--neon-hi); stroke-width:1; }
+.flow-gate text { fill:var(--amber); font-size:11.5px; font-weight:700; }
+/* "IDE open" presence on the desktop project node: muted ink in every tone, static, never a running signal. */
+.flow-project-ide { fill:var(--quiet); font-size:11.5px; font-weight:600; }
+
+/* Compact quick-jump strip for quiet projects while "Running only" is active. */
+.flow-quiet-tray { display:flex; flex-wrap:wrap; align-items:center; gap:6px 8px; margin-top:10px; padding:7px 11px; border:1px solid var(--rule); border-radius:7px; background:var(--surface); }
+.flow-quiet-tray[hidden] { display:none; }
+.flow-quiet-label { color:var(--quiet); font-size:12.5px; font-weight:650; }
+.flow-quiet-chips { display:flex; flex-wrap:wrap; gap:5px; }
+.flow-quiet-chip { min-height:26px; padding:3px 10px; border:1px solid var(--rule); border-radius:999px; background:var(--paper); color:var(--quiet); font-size:12.5px; font-weight:600; }
+.flow-quiet-chip:hover { color:var(--ink); border-color:var(--line-strong); background:var(--hover); }
+.flow-quiet-chip[aria-pressed="true"] { background:var(--active); border-color:var(--claude); color:var(--ink); }
+
+/* Narrow screens: a stacked strip and cards replace the schematic. */
+.flow-strip, .flow-cards { display:none; }
+.flow-strip { margin:0; padding:0; list-style:none; gap:8px; }
+.flow-chip { display:grid; gap:1px; padding:7px 12px; border:1px solid var(--rule); border-left:4px solid var(--quiet); border-radius:5px; background:var(--surface); min-width:0; }
+.flow-chip[data-agent="neon"] { border-left-color:var(--neon); }
+.flow-chip[data-agent="claude"] { border-left-color:var(--claude); }
+.flow-chip[data-agent="codex"] { border-left-color:var(--codex); }
+.flow-chip[data-slot] { border-left-color:var(--lane); }
+.flow-chip-role, .flow-chip-status { color:var(--quiet); font-size:12.5px; }
+.flow-chip[data-tone="running"] .flow-chip-status { color:var(--claude-ink); font-weight:600; }
+.flow-chip-focus { font-size:12.5px; overflow-wrap:anywhere; }
+.flow-chip-focus[hidden] { display:none; }
+.flow-chip[data-watchdog="true"] .flow-chip-focus { color:var(--amber); font-weight:600; }
+.flow-cards { margin-top:10px; gap:6px; }
+.flow-card { width:100%; min-width:0; display:grid; grid-template-columns:auto minmax(0, 1fr); column-gap:10px; align-items:center; padding:7px 12px; border:1px solid var(--rule); border-radius:5px; background:var(--surface); text-align:left; }
+.flow-card > :not(.flow-card-lamp) { grid-column:2; overflow-wrap:anywhere; }
+.flow-card:hover, .flow-card[aria-pressed="true"] { background:var(--active); border-color:var(--line); }
+/* `display:grid` above would otherwise beat the hidden attribute. */
+.flow-card[hidden], .flow-cards-empty[hidden] { display:none; }
+/* Stands in for the list when nothing runs, about one card tall, so the content below does not jump far. */
+.flow-cards-empty { display:grid; place-items:center; min-height:56px; padding:7px 12px; border:1px dashed var(--line-strong); border-radius:5px; background:var(--surface); color:var(--quiet); font-size:13.5px; text-align:center; }
+.flow-card-lamp { grid-row:1 / span 6; width:9px; height:9px; border:1px solid var(--dot); border-radius:50%; }
+.flow-card[data-tone="running"] .flow-card-lamp { background:var(--claude); border-color:var(--claude); }
+.flow-card[data-tone="recent"] .flow-card-lamp { background:var(--recent); border-color:var(--recent-rule); }
+.flow-card[data-tone="unknown"] .flow-card-lamp { border-style:dashed; border-color:var(--stale); }
+.flow-card-status, .flow-card-route { color:var(--quiet); font-size:12.5px; line-height:1.35; }
+.flow-card-route:empty { display:none; }
+.flow-card[data-tone="running"] .flow-card-route { color:var(--claude-ink); font-weight:600; }
+.flow-card-watchdog { justify-self:start; margin-top:4px; padding:1px 8px; border:1px solid var(--amber); border-radius:4px; background:var(--warn-bg); color:var(--amber); font-size:12.5px; font-weight:700; }
+.flow-card-watchdog[hidden] { display:none; }
+.flow-card-gate { justify-self:start; margin-top:4px; padding:1px 8px; border:1px solid var(--neon-hi); border-radius:4px; background:var(--warn-bg); color:var(--amber); font-size:13px; font-weight:650; }
+.flow-card-gate[hidden] { display:none; }
+/* "IDE open" presence: neutral and static, never a running signal. */
+.flow-card-ide { justify-self:start; margin-top:4px; padding:1px 8px; border:1px solid var(--rule); border-radius:4px; background:var(--surface); color:var(--quiet); font-size:13px; font-weight:600; }
+.flow-card-ide[hidden] { display:none; }
+
+@media (max-width:1280px) {
+  .board-layout[data-view="map"] { grid-template-columns:minmax(0, 1fr) 332px; }
+}
+@media (max-width:980px) {
+  .board-layout[data-view="map"] { grid-template-columns:minmax(0, 1fr); }
+  .board-layout[data-view="map"] .board-detail { grid-column:1; }
+  .flow-step-rail { grid-template-columns:repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width:760px) {
+  .flow-stage { display:none; }
+  .flow-strip, .flow-cards { display:grid; }
+}
+@media (max-width:520px) {
+  .flow-step-rail { grid-template-columns:minmax(0, 1fr); }
+}

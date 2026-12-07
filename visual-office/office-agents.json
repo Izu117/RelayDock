@@ -1,0 +1,8 @@
+{
+  "$comment": "Read-only registry of optional external AI agents for the flow map. One entry per CLI: id (a-z, 0-9, -; 2-32 chars; not neon/claude/codex or model-*), name (<=32), short (<=16), role (<=24), commandMatch (command words such as the CLI's file name without .exe; claude, codex, agy and shells are ignored) and an optional logDir (absolute folder whose newest .jsonl/.log mtime refines liveness; contents are never read). An agent appears only while running or active in the last 15 minutes. Invalid entries are skipped; a malformed file means no external agents.",
+  "agents": [
+    { "id": "fable", "name": "Fable", "short": "Fable", "role": "External agent", "commandMatch": ["fable"], "logDir": "" },
+    { "id": "deepseek", "name": "DeepSeek", "short": "DeepSeek", "role": "External agent", "commandMatch": ["deepseek", "opencode", "opencode-cli"], "logDir": "" },
+    { "id": "kryptonite", "name": "Kryptonite", "short": "Kryptonite", "role": "External agent", "commandMatch": ["kryptonite"], "logDir": "" }
+  ]
+}

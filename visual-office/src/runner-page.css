@@ -1,0 +1,37 @@
+.runner-shell { max-width: 640px; }
+.runner-card {
+  display: grid;
+  gap: 12px;
+  padding: 20px;
+  border: 1px solid #d9d7cc;
+  border-radius: 12px;
+  background: #fbf9f2;
+}
+.runner-card[hidden], .runner-card [hidden] { display: none; }
+.runner-card label { font-size: .875rem; font-weight: 650; }
+.runner-card input, .runner-card textarea {
+  padding: 8px 10px;
+  border: 1px solid #babeb2;
+  border-radius: 5px;
+  background: #fffdf7;
+  color: inherit;
+  font: inherit;
+}
+.runner-card input { width: 6rem; }
+.runner-card textarea { width: 100%; resize: vertical; }
+.runner-card p { margin: 0; overflow-wrap: anywhere; }
+.runner-card button {
+  justify-self: start;
+  min-height: 42px;
+  padding: 7px 12px;
+  border: 1px solid #adb9a8;
+  border-radius: 5px;
+  background: #e9eee2;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.runner-card button:disabled { opacity: .6; cursor: default; }
+.runner-card button:not(:disabled):hover { background: #dbe5d8; }
+.runner-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+#runner-target { margin-bottom: 8px; }
