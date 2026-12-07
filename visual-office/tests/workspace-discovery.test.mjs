@@ -197,6 +197,14 @@ test("Shared Brain is opt-in and the RelayDock environment variable takes preced
   }
 });
 
+test("localWorkspace allows mid-component tildes only in Windows paths", () => {
+  const shortPath = "C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\brain";
+  assert.equal(localWorkspace(shortPath), shortPath);
+  for (const path of ["~/Private", "/home/~user", "/tmp/runner~1", "C:\\Users\\~user\\brain", "C:\\Projects\\~"]) {
+    assert.equal(localWorkspace(path), null, path);
+  }
+});
+
 test("workspace paths parse on POSIX and Windows regardless of the host", () => {
   for (const path of ["/Users/dev/my-app", "/home/dev/api", "C:\\Projects\\my-app"]) {
     assert.equal(localWorkspace(path), path);

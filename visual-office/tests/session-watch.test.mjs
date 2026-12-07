@@ -830,7 +830,7 @@ test("a non-Git project root (gamma) is watched as a plain folder: no worktrees,
   const parent = (id, cwd) => rollout(id, { cwd, source: "vscode", thread_source: "user" });
   const child = (id, parentId) => rollout(id, { cwd: "elsewhere", thread_source: "subagent",
     source: { subagent: { thread_spawn: { parent_thread_id: parentId, agent_path: "/root/worker" } } } });
-  parent(thread(1), (plain.toUpperCase().replace(/\\/g, "/") + "/Render/").replace(/\/+/g, "//"));
+  parent(thread(1), ((process.platform === "win32" ? plain.toUpperCase() : plain).replace(/\\/g, "/") + "/Render/").replace(/\/+/g, "//"));
   child(thread(2), thread(1));
   parent(thread(3), sibling);
   child(thread(4), thread(3));

@@ -7,7 +7,7 @@ export const windowsWorkspace = (value) => typeof value === "string" && drive.te
 
 /** Validate before normalizing so traversal, device namespaces and ambiguous components cannot be hidden. */
 export function localWorkspace(value) {
-  if (typeof value !== "string" || value.length > 1024 || !/^[\p{L}\p{M}\p{N} ._()\-+@/\\:]+$/u.test(value)) return null;
+  if (typeof value !== "string" || value.length > 1024 || !/^[\p{L}\p{M}\p{N} ._()\-+@~/\\:]+$/u.test(value)) return null;
   const windows = windowsWorkspace(value);
   if (!windows && (!value.startsWith("/") || value.includes("\\"))) return null;
   const path = windows ? value.replace(/\//g, "\\") : value;
@@ -15,6 +15,7 @@ export function localWorkspace(value) {
   const clean = path.endsWith(separator) ? path.slice(0, -1) : path;
   const parts = clean.slice(windows ? 3 : 1).split(separator);
   if (parts.some((part) => !part || part === "." || part === ".." || part.includes(":") || sensitive.test(part))) return null;
+  if (parts.some((part) => windows ? part.startsWith("~") : part.includes("~"))) return null;
   const appData = windows ? parts.findIndex((part) => /^AppData$/i.test(part)) : -1;
   if (appData !== -1 && !/^Local\\Temp$/i.test(parts.slice(appData + 1, appData + 3).join("\\"))) return null;
   if (windows && (windowsSystem.test(parts[0]) || parts.some((part) => /[. ]$|^(?:CON|PRN|AUX|NUL|(?:COM|LPT)[1-9])(?:\.|$)/i.test(part)))) return null;
