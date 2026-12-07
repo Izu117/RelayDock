@@ -541,14 +541,21 @@ test("editing office-projects.json invalidates the cached config and wakes SSE",
   const { res } = connect();
   assert.deepEqual(Object.keys(streamPayload(res.frames[0]).projects), ["relay"]);
   res.write = (frame) => { res.emit("snapshot", streamPayload(frame)); return true; };
-  const pushed = once(res, "snapshot", { signal: AbortSignal.timeout(5000) });
-  writeFileSync(file, JSON.stringify({ replaceDefaults: true, projects: [
-    { id: "custom", name: "Custom", root: "C:\\Projects\\Custom" },
-  ] }));
-  const [updated] = await pushed;
-  assert.equal(updated.replaceCatalog, true);
-  assert.deepEqual(Object.keys(updated.projects), ["custom"]);
-  assert.deepEqual(updated.catalog, [{ id: "custom", name: "Custom", root: "C:\\Projects\\Custom" }]);
+  const controller = new AbortController();
+  // Keep the event loop alive while the non-persistent watcher waits for the file change.
+  const deadline = setTimeout(() => controller.abort(), 5000);
+  try {
+    const pushed = once(res, "snapshot", { signal: controller.signal });
+    writeFileSync(file, JSON.stringify({ replaceDefaults: true, projects: [
+      { id: "custom", name: "Custom", root: "C:\\Projects\\Custom" },
+    ] }));
+    const [updated] = await pushed;
+    assert.equal(updated.replaceCatalog, true);
+    assert.deepEqual(Object.keys(updated.projects), ["custom"]);
+    assert.deepEqual(updated.catalog, [{ id: "custom", name: "Custom", root: "C:\\Projects\\Custom" }]);
+  } finally {
+    clearTimeout(deadline);
+  }
 });
 
 test("stream removes a resetting client and still delivers the same tick to its sibling", (t) => {

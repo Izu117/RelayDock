@@ -67,6 +67,6 @@ jobs:
           if ($LASTEXITCODE -eq 0) {
             gh release upload $env:RELEASE_TAG @assets --clobber
           } else {
-            gh release create $env:RELEASE_TAG @assets --verify-tag --title "RelayDock $env:RELEASE_TAG" --generate-notes --notes 'Clone RelayDock, check out this release tag, then run `RelayDock.exe --repo <path-to-RelayDock>`.'
+            gh release create $env:RELEASE_TAG @assets --verify-tag --title "RelayDock $env:RELEASE_TAG" --generate-notes --notes 'Clone RelayDock, check out this release tag, then run `RelayDock.exe --repo <path-to-RelayDock> --show`.'
           }
           if ($LASTEXITCODE -ne 0) { throw "gh release failed with $LASTEXITCODE" }
