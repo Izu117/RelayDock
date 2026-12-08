@@ -458,6 +458,8 @@ test("flow map: every conduit bed paints below every luminous path, including sh
 test("flow map: every trace has a fixed three-layer CSS beam and exact endpoint ports", () => {
   const { doc, created, find } = fakeDom();
   const map = createFlowMap(() => {}, doc);
+  // "Active only" off: this test asserts on quiet projects drawn in the SVG.
+  find((n) => n.attrs?.class === "flow-active-filter", map.root)[0].listeners.click();
   const [svg] = find((n) => n.tag === "svg", map.root);
   const groups = svg.children.find((n) => n.attrs?.class === "flow-beams").children;
   const group = (id) => groups.find((n) => n.attrs["data-from"] + "-" + n.attrs["data-to"] === id);

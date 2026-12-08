@@ -1,4 +1,4 @@
-import { AGENTS, DEMO_BANNER, flowMapModel, isProjectLink, linkIds, projectGateState, timedText, formatElapsed, type AgentId, type AgentSpec, type FlowMap, type FlowStageId, type FlowTone, type SlotMap } from "./flow-map-model.ts";
+import { AGENTS, DEMO_BANNER, flowMapModel, isProjectLink, linkIds, projectGateState, timedText, formatElapsed, type AgentId, type AgentSpec, type FlowMap, type FlowProject, type FlowStageId, type SlotMap } from "./flow-map-model.ts";
 import { boardRooms } from "./board-model.ts";
 import { focusIndex } from "./event-feed.ts";
 import type { Connection, OfficeSnapshot } from "./office-snapshot.ts";
@@ -100,15 +100,20 @@ export function orthoPath(points: Point[], radius = 12): string {
 /**
  * The canvas for `lanes` dynamic lanes and `projects` projects: each lane adds one 24 px entry to every project card (so the
  * project step and card height grow with it), and the height covers both columns. 0 lanes and up to 6 projects give the
- * original 1180 × 620 map.
+ * original 1180 × 620 map. A project stack shorter than the canvas is centred vertically (`projectTop` is the first
+ * project's rail centre).
  */
-export type FlowLayout = { lanes: number; step: number; cardH: number; height: number };
+export type FlowLayout = { lanes: number; step: number; cardH: number; height: number; projectTop: number };
 export function flowLayout(lanes: number, projects: number): FlowLayout {
   const step = PROJECT.step + LANE_GAP * lanes;
   const cardH = PROJECT.h + LANE_GAP * lanes;
-  const projectBottom = PROJECT.top + Math.max(0, projects - 1) * step - PROJECT.h / 2 + cardH;
+  const stackH = projects > 0 ? (projects - 1) * step + cardH : 0;
+  const projectBottom = PROJECT.top - PROJECT.h / 2 + stackH;
   const laneBottom = lanes ? LANE.top + (lanes - 1) * LANE.step + LANE.h : 0;
-  return { lanes, step, cardH, height: Math.max(H, projectBottom + 22, laneBottom + 24) };
+  const height = Math.max(H, projectBottom + 22, laneBottom + 24);
+  const freeY = projects > 0 ? Math.max(0, height - 44 - stackH) : 0;
+  const projectTop = Math.round(PROJECT.top + freeY / 2);
+  return { lanes, step, cardH, height, projectTop };
 }
 const CORE_LAYOUT = flowLayout(0, 6);
 
@@ -141,7 +146,7 @@ export function linkGeometry(from: AgentId, to: string, projectIndex: number, la
   }
   const offset = fromSlot === undefined && Object.hasOwn(ENTRY, from) ? ENTRY[from] : LANE_ENTRY(fromSlot ?? 0);
   const trunk = fromSlot === undefined && Object.hasOwn(TRUNK, from) ? TRUNK[from] : LANE_TRUNK(fromSlot ?? 0);
-  const cy = PROJECT.top + projectIndex * layout.step + offset;
+  const cy = layout.projectTop + projectIndex * layout.step + offset;
   const points: Point[] = [[a.x + a.w + 2.5, sy], [trunk, sy], [trunk, cy], [PROJECT.x - PORT_DOCK, cy]];
   // Neon and Claude pills sit above their rail; Codex and every dynamic lane below theirs.
   const below = from === "codex" || fromSlot !== undefined;
@@ -158,7 +163,7 @@ export function watchdogReturnGeometry(from: AgentId, projectIndex: number, layo
   { d: string; arrow: string; start: Point; end: Point; points: Point[] } {
   const fromSlot = slots.get(from);
   const a = agentBox(from, fromSlot);
-  const cy = PROJECT.top + projectIndex * layout.step;
+  const cy = layout.projectTop + projectIndex * layout.step;
   const sx = GATE_X + GATE_R;
   const sy = cy;
   const gutterX = 940;
@@ -220,7 +225,8 @@ export function createFlowMap(onSelectProject: (id: string) => void, doc: Docume
   const clear = (node: Element) => { node.textContent = ""; };
 
   let demo = false;
-  let activeOnly = false;
+  let activeOnly = true;
+  let lastMap: FlowMap | null = null;
   let focusAgent: AgentId | null = null;
   let hoverId: string | null = null;
   let last: { connection: Connection; snapshot: OfficeSnapshot | null; now: number; selected: string } | null = null;
@@ -241,9 +247,9 @@ export function createFlowMap(onSelectProject: (id: string) => void, doc: Docume
   const motionControls = html("div", { class: "flow-motion-controls", hidden: "" }, undefined, motionNote, motionButton);
   const overflowChip = html("p", { class: "flow-overflow", role: "note", tabindex: "0", hidden: "" });
   const demoButton = html("button", { type: "button", class: "flow-demo", "aria-pressed": "false" }, "Preview flow");
-  const activeButton = html("button", { type: "button", class: "flow-active-filter", "aria-pressed": "false" }, undefined,
+  const activeButton = html("button", { type: "button", class: "flow-active-filter", "aria-pressed": "true" }, undefined,
     html("span", { class: "flow-switch", "aria-hidden": "true" }, undefined, html("span", { class: "flow-switch-thumb", "aria-hidden": "true" })),
-    doc.createTextNode("Running only"));
+    doc.createTextNode("Active only"));
   const banner = html("p", { class: "flow-banner", role: "note", hidden: "" }, DEMO_BANNER);
 
   // Live 4-stage blueprint step rail above the stage (pure HTML textContent, zero DOM churn on poll).
@@ -272,15 +278,14 @@ export function createFlowMap(onSelectProject: (id: string) => void, doc: Docume
     html("span", { class: "flow-col-hdr", "data-col": "gates" }, "GATES"),
     html("span", { class: "flow-col-hdr", "data-col": "projects" }, "PROJECTS"));
 
-  // Compact jump strip for the projects "Running only" steps back from (quiet, recent, unverified) on current/preview data.
+  // Compact jump strip for the projects "Active only" leaves off the canvas.
   const quietChips = html("div", { class: "flow-quiet-chips" });
   const quietLabel = html("span", { class: "flow-quiet-label" }, "Quiet projects:");
   const quietTray = html("div", { class: "flow-quiet-tray", role: "region", "aria-label": "Quiet projects", hidden: "" }, undefined,
     quietLabel, quietChips);
   let lastQuietKey = "";
-  let lastQuietProjects: { id: string; name: string; tone: FlowTone }[] = [];
+  let lastQuietProjects: FlowProject[] = [];
   let lastSelected = "";
-  let lastLive = false;
   let lastHasUnknownAgent = false;
 
   // SVG shell: kept across topology changes, so the motion and focus attributes on it persist.
@@ -320,7 +325,6 @@ export function createFlowMap(onSelectProject: (id: string) => void, doc: Docume
   const strip = html("ul", { class: "flow-strip", "aria-label": "Agent" });
   const chips = new Map<AgentId, { item: HTMLLIElement; title: HTMLElement; status: HTMLSpanElement; focus: HTMLSpanElement }>();
   const cards = html("div", { class: "flow-cards" });
-  const cardsEmpty = html("p", { class: "flow-cards-empty", role: "note", hidden: "" }, "No active flows");
   const cardViews = new Map<string, { button: HTMLButtonElement; name: HTMLElement; route: HTMLSpanElement; status: HTMLSpanElement; watchdog: HTMLSpanElement; gate: HTMLSpanElement; ide: HTMLSpanElement }>();
 
   // Hover, keyboard focus and agent focus only flip attributes: no node moves or resizes.
@@ -356,11 +360,14 @@ export function createFlowMap(onSelectProject: (id: string) => void, doc: Docume
   }
 
   let topology = "";
-  const topologyKey = (agents: readonly AgentSpec[], projects: readonly ProjectSpec[]) =>
-    agents.map((agent) => (agent.slot === undefined ? agent.id : `${agent.id}@${agent.slot}`)).join(",") + "|" + projects.map((project) => project.id).join(",");
-  /** (Re)builds every lane, project, link, chip and card; only called when the set of agent or project ids changes. */
-  function build(agents: readonly AgentSpec[], projects: readonly ProjectSpec[]): void {
-    topology = topologyKey(agents, projects);
+  const topologyKey = (agents: readonly AgentSpec[], projects: readonly ProjectSpec[], listed: readonly ProjectSpec[]) =>
+    [agents.map((agent) => (agent.slot === undefined ? agent.id : `${agent.id}@${agent.slot}`)), projects.map((project) => project.id), listed.map((project) => project.id)].join("|");
+  /**
+   * (Re)builds every lane, project, link, chip and card; only called when the set of agent, drawn project or listed project
+   * ids changes. `projects` are drawn on the canvas; every `listed` project gets a narrow-layout card.
+   */
+  function build(agents: readonly AgentSpec[], projects: readonly ProjectSpec[], listed: readonly ProjectSpec[] = projects): void {
+    topology = topologyKey(agents, projects, listed);
     const active = doc.activeElement;
     const oldNodes = [...nodes.keys()];
     const oldCards = [...cardViews.keys()];
@@ -431,7 +438,7 @@ export function createFlowMap(onSelectProject: (id: string) => void, doc: Docume
     }
 
     projects.forEach((room, i) => {
-      const cy = PROJECT.top + i * layout.step;
+      const cy = layout.projectTop + i * layout.step;
       const diamondPath = `M${GATE_X},${cy - GATE_R} L${GATE_X + GATE_R},${cy} L${GATE_X},${cy + GATE_R} L${GATE_X - GATE_R},${cy} Z`;
       const glyph = svg("text", { class: "flow-diamond-glyph", x: GATE_X, y: cy + 3.8, "text-anchor": "middle" });
       const gateGroup = svg("g", { class: "flow-diamond", "data-project": room.id, "data-gate-state": "unknown" },
@@ -482,7 +489,7 @@ export function createFlowMap(onSelectProject: (id: string) => void, doc: Docume
       nodes.set("agent:" + agent.id, { group, status, name, title, focus, count: { badge: count, text: countText } });
     }
     projects.forEach((room, i) => {
-      const box = { x: PROJECT.x, y: PROJECT.top + i * layout.step - PROJECT.h / 2, w: PROJECT.w, h: layout.cardH };
+      const box = { x: PROJECT.x, y: layout.projectTop + i * layout.step - PROJECT.h / 2, w: PROJECT.w, h: layout.cardH };
       const group = nodeGroup("project", room.id, box, room.name);
       const status = svg("text", { class: "flow-node-status", x: box.x + 30, y: box.y + 56 });
       const name = svg("text", { class: "flow-node-name", x: box.x + 30, y: box.y + 30 });
@@ -529,7 +536,7 @@ export function createFlowMap(onSelectProject: (id: string) => void, doc: Docume
       strip.append(item);
       chips.set(agent.id, { item, title, status, focus });
     }
-    for (const room of projects) {
+    for (const room of listed) {
       const route = html("span", { class: "flow-card-route" });
       const status = html("span", { class: "flow-card-status" });
       const watchdog = html("span", { class: "flow-card-watchdog", hidden: "" }, "Overdue 5m+");
@@ -542,7 +549,6 @@ export function createFlowMap(onSelectProject: (id: string) => void, doc: Docume
       cards.append(button);
       cardViews.set(room.id, { button, name, route, status, watchdog, gate, ide });
     }
-    cards.append(cardsEmpty);
     paintFocus();
     if (nodeAt >= 0) {
       const keys = [...nodes.keys()];
@@ -577,6 +583,7 @@ export function createFlowMap(onSelectProject: (id: string) => void, doc: Docume
     setText(motionButton, motionOverride ? "Turn beams off" : "Turn beams on");
     setText(motionNote, motionOverride ? "Beams enabled for this page" : MOTION_NOTE);
   }
+  for (const target of [canvas, cards]) setAttr(target, "data-active-only", "true");
   motionQuery?.addEventListener?.("change", (event) => {
     reducedMotion = Boolean((event as MediaQueryListEvent).matches);
     paintMotion();
@@ -589,27 +596,46 @@ export function createFlowMap(onSelectProject: (id: string) => void, doc: Docume
   });
   paintMotion();
 
+  // Ids that were neither running, recent nor gated on the last live paint.
+  let liveIdle: ReadonlySet<string> | null = null;
   /**
-   * Under "Running only" on current (or preview) data, only running cards stay; stale data hides nothing here. `focused` is
-   * read before the caller changes any attribute that could hide a card; focus on a card being hidden moves first.
+   * The projects "Active only" leaves off: those neither running, recent nor gated. A stale read keeps the last live choice
+   * (its tones are all unknown), so a brief disconnect never rebuilds the canvas. Nothing is left off when the toggle is
+   * off, there is no data, or no project qualifies (the map is never blank).
+   */
+  function hiddenProjects(map: FlowMap): FlowProject[] {
+    let idle: FlowProject[];
+    if (map.isDemo || (map.connection === "connected" && !map.waitingData)) {
+      idle = map.projects.filter((project) => project.tone !== "running" && project.tone !== "recent" && !project.gateCount);
+      if (!map.isDemo) liveIdle = new Set(idle.map((project) => project.id));
+    } else if (map.connection === "stale" && last?.snapshot) {
+      // With no live paint to keep, the last observed links and gates decide.
+      const seen = new Set(map.links.filter((link) => isProjectLink(link) && link.state !== "quiet").map((link) => link.to));
+      idle = map.projects.filter((project) => (liveIdle ? liveIdle.has(project.id) : !seen.has(project.id) && !project.gateCount));
+    } else return [];
+    return activeOnly && idle.length < map.projects.length ? idle : [];
+  }
+
+  /**
+   * Narrow layout: the same projects as the canvas. `focused` is read before the caller changes any attribute that could
+   * hide a card; focus on a card being hidden moves first.
    */
   function syncCardsFilter(focused: Element | null): void {
-    const filtering = activeOnly && lastLive;
+    const hidden = new Set(lastQuietProjects.map((project) => project.id));
     const buttons = [...cardViews.values()].map((view) => view.button);
-    const hide = (button: HTMLButtonElement) => filtering && button.getAttribute("data-tone") !== "running";
+    const hide = (button: HTMLButtonElement) => hidden.has(button.getAttribute("data-project")!);
     const shown = buttons.filter((button) => !hide(button));
     for (const button of shown) setHidden(button, false);
     if (buttons.some((button) => button === focused && hide(button))) (shown[0] ?? activeButton).focus({ preventScroll: true });
     for (const button of buttons) if (hide(button)) setHidden(button, true);
-    setHidden(cardsEmpty, !filtering || shown.length > 0);
   }
 
-  /** Keeps the compact not-running chip strip synced with "Running only" on current/preview data, rescuing focus before rebuild/hide. */
+  /** Keeps the off-canvas chip strip synced with "Active only", rescuing focus before rebuild/hide. */
   function syncQuietTray(focused: Element | null): void {
-    const show = activeOnly && lastLive && lastQuietProjects.length > 0;
+    const show = lastQuietProjects.length > 0;
     const verifiedQuiet = !lastHasUnknownAgent && lastQuietProjects.every((project) => project.tone === "quiet");
     const heading = verifiedQuiet ? "Quiet projects" : "Inactive projects";
-    setText(quietLabel, heading + ":");
+    setText(quietLabel, `${heading} (${lastQuietProjects.length}):`);
     setAttr(quietTray, "aria-label", heading);
     const oldChips = Array.from(quietChips.children) as HTMLButtonElement[];
     const focusedAt = focused ? oldChips.indexOf(focused as HTMLButtonElement) : -1;
@@ -641,14 +667,12 @@ export function createFlowMap(onSelectProject: (id: string) => void, doc: Docume
     setHidden(quietTray, !show);
   }
 
-  // A page-only view toggle, using attributes alone, so nothing is rebuilt and no choice is stored.
+  // A page-only view toggle; no choice is stored. The last map is repainted, so the canvas gains or drops projects at once.
   activeButton.addEventListener("click", () => {
-    const focused = doc.activeElement;
     activeOnly = !activeOnly;
     setAttr(activeButton, "aria-pressed", String(activeOnly));
     for (const target of [canvas, cards]) if (activeOnly) setAttr(target, "data-active-only", "true"); else target.removeAttribute("data-active-only");
-    syncCardsFilter(focused);
-    syncQuietTray(focused);
+    if (lastMap) paint(lastMap, lastSelected);
   });
 
   demoButton.addEventListener("click", () => {
@@ -660,7 +684,14 @@ export function createFlowMap(onSelectProject: (id: string) => void, doc: Docume
   });
 
   function paint(map: FlowMap, selected: string): void {
-    if (topologyKey(map.agents, map.projects) !== topology) build(map.agents, map.projects);
+    lastMap = map;
+    lastQuietProjects = hiddenProjects(map);
+    const off = new Set(lastQuietProjects.map((project) => project.id));
+    const drawn = map.projects.filter((project) => !off.has(project.id));
+    // A focused project (node or card) that leaves the canvas hands focus to its own chip.
+    const before = doc.activeElement;
+    const leaving = before ? [...off].find((id) => nodes.get("project:" + id)?.group === before || cardViews.get(id)?.button === before) : undefined;
+    if (topologyKey(map.agents, drawn, map.projects) !== topology) build(map.agents, drawn, map.projects);
     const focused = doc.activeElement;
     paintOverflow(map);
     setAttr(canvas, "data-connection", map.isDemo ? "demo" : map.connection);
@@ -675,7 +706,6 @@ export function createFlowMap(onSelectProject: (id: string) => void, doc: Docume
     }
     paintMotion();
     const current = map.isDemo || (map.connection === "connected" && !map.waitingData);
-    lastLive = current;
     lastHasUnknownAgent = map.agents.some((agent) => agent.tone === "unknown");
     if (busGroup) {
       const hubLinks = map.links.filter((link) => !isProjectLink(link) && link.from === "neon" && (link.to === "claude" || link.to === "codex"));
@@ -741,14 +771,12 @@ export function createFlowMap(onSelectProject: (id: string) => void, doc: Docume
     }
     const shortName = new Map(map.agents.map((agent) => [agent.id, agent.short]));
     for (const project of map.projects) {
-      const view = nodes.get("project:" + project.id)!;
+      // No node when the project is off the canvas; its card and chip still follow the data.
+      const view = nodes.get("project:" + project.id);
       const isSelected = String(project.id === selected);
       const partial = Boolean(map.partialProjects?.includes(project.id));
       const overflowWatchdog = Boolean(map.overflowWatchdogProjects?.includes(project.id));
       const gateState = projectGateState(project, map.links, current, { partial, overflowWatchdog });
-      setAttr(view.group, "data-tone", project.tone);
-      setAttr(view.group, "data-watchdog", String(gateState === "watchdog"));
-      setAttr(view.group, "aria-pressed", isSelected);
       const gate = gateViews.get(project.id);
       if (gate) {
         setAttr(gate.group, "data-gate-state", gateState);
@@ -760,18 +788,23 @@ export function createFlowMap(onSelectProject: (id: string) => void, doc: Docume
       const watchdogNote = gateState === "watchdog" ? "Over 5 minutes" : "";
       const gates = project.gateCount ? `${project.gateCount} pending ${project.gateCount === 1 ? "gate" : "gates"}` : "";
       const described = [project.name, project.shortStatus, watchdogNote, gates, project.ideLabel].filter(Boolean).join(", ");
-      setAttr(view.group, "aria-label", described);
-      setText(view.title, described);
-      // The gate pill occupies the card's right edge (52px + 8px inset); keep the title clear of it.
-      fitText(view.name, cap(project.name, 20), project.gateCount > 0 ? PROJECT.w - 94 : PROJECT.w - 42);
-      // The full status stays in the title and aria-label; the drawn line is squeezed to the card.
-      fitText(view.status, project.shortStatus, PROJECT.w - 42, STATUS_CHAR);
-      setText(view.extra!.text, project.gateCount ? `${project.gateCount} ${project.gateCount === 1 ? "gate" : "gates"}` : "");
-      setHidden(view.extra!.badge, !gates);
-      setHidden(view.extra!.ide, !project.ideLabel);
-      const besideDots = project.activeAgents.length > 0 && view.extra!.box.h < SHORT_CARD;
-      fitText(view.extra!.ide, cap(project.ideLabel ?? "", besideDots ? MAX_IDE_BESIDE_DOTS : MAX_IDE), PROJECT.w - 38, IDE_CHAR);
-      paintDots(view.extra!, project.activeAgents);
+      if (view) {
+        setAttr(view.group, "data-tone", project.tone);
+        setAttr(view.group, "data-watchdog", String(gateState === "watchdog"));
+        setAttr(view.group, "aria-pressed", isSelected);
+        setAttr(view.group, "aria-label", described);
+        setText(view.title, described);
+        // The gate pill occupies the card's right edge (52px + 8px inset); keep the title clear of it.
+        fitText(view.name, cap(project.name, 20), project.gateCount > 0 ? PROJECT.w - 94 : PROJECT.w - 42);
+        // The full status stays in the title and aria-label; the drawn line is squeezed to the card.
+        fitText(view.status, project.shortStatus, PROJECT.w - 42, STATUS_CHAR);
+        setText(view.extra!.text, project.gateCount ? `${project.gateCount} ${project.gateCount === 1 ? "gate" : "gates"}` : "");
+        setHidden(view.extra!.badge, !gates);
+        setHidden(view.extra!.ide, !project.ideLabel);
+        const besideDots = project.activeAgents.length > 0 && view.extra!.box.h < SHORT_CARD;
+        fitText(view.extra!.ide, cap(project.ideLabel ?? "", besideDots ? MAX_IDE_BESIDE_DOTS : MAX_IDE), PROJECT.w - 38, IDE_CHAR);
+        paintDots(view.extra!, project.activeAgents);
+      }
       const card = cardViews.get(project.id)!;
       setText(card.name, project.name);
       setAttr(card.button, "data-tone", project.tone);
@@ -788,10 +821,9 @@ export function createFlowMap(onSelectProject: (id: string) => void, doc: Docume
     }
     lastSelected = selected;
     paintDiamondActive();
-    // Everything the narrow layout's cards hide, so no project is unreachable under "Running only".
-    lastQuietProjects = current ? map.projects.filter((project) => project.tone !== "running").map(({ id, name, tone }) => ({ id, name, tone })) : [];
     syncCardsFilter(focused);
     syncQuietTray(focused);
+    if (leaving !== undefined) (Array.from(quietChips.children) as HTMLButtonElement[]).find((chip) => chip.getAttribute("data-project") === leaving)?.focus({ preventScroll: true });
   }
 
   /** One dot per agent running on a project, right to left from the card's corner; redrawn only when that set changes. */

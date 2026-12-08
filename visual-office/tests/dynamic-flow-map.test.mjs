@@ -216,6 +216,8 @@ test("colliding agent/project ids keep distinct nodes, links, full labels and fo
   const { doc, find } = fakeDom();
   const selected = [];
   const map = createFlowMap((id) => selected.push(id), doc);
+  // "Active only" off: this test asserts on quiet projects drawn in the SVG.
+  find((n) => n.attrs?.class === "flow-active-filter", map.root)[0].listeners.click();
   const long = "W".repeat(32);
   const fable = { id: "fable", name: long, brain: "Fable" };
   const dispatch = { target: "fable", label: "Dispatch Fable", live: true };
@@ -249,6 +251,8 @@ test("colliding agent/project ids keep distinct nodes, links, full labels and fo
 test("renderer: a lane or project set change rebuilds and resizes the SVG; ordinary polls keep every beam node", () => {
   const { doc, find } = fakeDom();
   const map = createFlowMap(() => {}, doc);
+  // "Active only" off: this test asserts on quiet projects drawn in the SVG.
+  find((n) => n.attrs?.class === "flow-active-filter", map.root)[0].listeners.click();
   const [svg] = find((n) => n.tag === "svg", map.root);
   const beams = () => svg.children.find((n) => n.attrs?.class === "flow-beams").children;
   assert.equal(svg.attrs.viewBox, "0 0 1180 620");

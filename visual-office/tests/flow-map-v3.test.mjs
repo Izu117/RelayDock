@@ -184,6 +184,8 @@ test("v3 renderer: step rail titles, screen-reader/mobile watchdogs, bus, diamon
   const selected = [];
   const handle = createFlowMap((id) => selected.push(id), doc);
   const [svg] = find((n) => n.tag === "svg", handle.root);
+  // "Active only" off: the quiet project's node and diamond are needed below.
+  find((n) => n.attrs?.class === "flow-active-filter", handle.root)[0].listeners.click();
   handle.render("connected", snap(LIVE), NOW, "alpha");
 
   // Step rail has title attributes carrying full label + value.
@@ -229,7 +231,7 @@ test("v3 renderer: step rail titles, screen-reader/mobile watchdogs, bus, diamon
   }
 });
 
-test("v3 quiet tray focus rescue: chip becomes running, sibling changes, last chip vanishes, and stale drop", () => {
+test("v3 quiet tray focus rescue: chip becomes running, sibling changes, last chip vanishes, stale and unavailable", () => {
   const { doc, find } = fakeDom();
   const handle = createFlowMap(() => {}, doc);
   const [tray] = find((n) => n.attrs?.class === "flow-quiet-tray", handle.root);
@@ -238,45 +240,52 @@ test("v3 quiet tray focus rescue: chip becomes running, sibling changes, last ch
   const chip = (id) => chips().find((c) => c.attrs["data-project"] === id);
 
   // 1. Focused chip stays quiet while a sibling changes -> focus follows rebuilt chip with same id.
-  handle.render("connected", snap(LIVE), NOW, "alpha");
-  activeBtn.listeners.click();
-  assert.deepEqual(chips().map((c) => c.attrs["data-project"]), ["beta", "gamma", "delta", "epsilon"]);
+  const one = { alpha: LIVE.alpha };
+  const busy = () => ({ roles: { ...quietRoles(), claude: { active: true, workers: 1 } } });
+  handle.render("connected", snap(one), NOW, "alpha");
+  assert.deepEqual(chips().map((c) => c.attrs["data-project"]), ["beta", "gamma", "delta", "epsilon", "relay"]);
   chip("epsilon").focus();
-  handle.render("connected", snap({ ...LIVE, delta: { roles: { ...quietRoles(), claude: { active: true, workers: 1 } } } }), NOW, "alpha");
-  assert.deepEqual(chips().map((c) => c.attrs["data-project"]), ["beta", "gamma", "epsilon"]);
+  handle.render("connected", snap({ ...one, delta: busy() }), NOW, "alpha");
+  assert.deepEqual(chips().map((c) => c.attrs["data-project"]), ["beta", "gamma", "epsilon", "relay"]);
   assert.equal(doc.activeElement, chip("epsilon"), "focus follows the same quiet chip across rebuild");
 
   // 2. Focused chip becomes running -> focus moves cleanly to remaining neighbor chip.
-  handle.render("connected", snap({
-    ...LIVE,
-    delta: { roles: { ...quietRoles(), claude: { active: true, workers: 1 } } },
-    epsilon: { roles: { ...quietRoles(), claude: { active: true, workers: 1 } } },
-  }), NOW, "alpha");
-  assert.deepEqual(chips().map((c) => c.attrs["data-project"]), ["beta", "gamma"]);
-  assert.equal(doc.activeElement, chip("gamma"), "focus lands on surviving neighbor");
+  handle.render("connected", snap({ ...one, delta: busy(), epsilon: busy() }), NOW, "alpha");
+  assert.deepEqual(chips().map((c) => c.attrs["data-project"]), ["beta", "gamma", "relay"]);
+  assert.equal(doc.activeElement, chip("relay"), "focus lands on surviving neighbor");
 
   // 3. Last quiet chip disappears -> focus rescues to activeBtn before tray hides.
   handle.render("connected", snap(Object.fromEntries(watchKeys.map((id) => [id, { roles: { ...quietRoles(), claude: { active: true, workers: 1 } } }]))), NOW, "alpha");
   assert.ok("hidden" in tray.attrs);
   assert.equal(doc.activeElement, activeBtn, "focus rescued to toggle when last quiet chip disappears");
 
-  // 4. Connection drops to stale while a quiet chip is focused -> focus rescues to activeBtn.
-  handle.render("connected", snap(LIVE), NOW, "alpha");
-  chip("gamma").focus();
-  handle.render("stale", snap(LIVE), NOW, "alpha");
-  assert.ok("hidden" in tray.attrs);
-  assert.equal(doc.activeElement, activeBtn, "focus rescued on stale drop");
+  // 4. Connection drops to stale -> same filtered topology, same nodes, focus stays on the chip.
+  handle.render("connected", snap(one), NOW, "alpha");
+  const [canvas] = find((n) => n.attrs?.class === "flow-svg", handle.root);
+  const drawn = () => find((n) => n.attrs?.class === "flow-node", canvas);
+  const liveNodes = drawn();
+  const gamma = chip("gamma");
+  gamma.focus();
+  handle.render("stale", snap(one), NOW, "alpha");
+  assert.equal("hidden" in tray.attrs, false);
+  assert.equal(drawn().length, liveNodes.length);
+  assert.ok(drawn().every((node, i) => node === liveNodes[i]), "no rebuild on stale");
+  assert.equal(doc.activeElement, gamma);
 
-  // 5. While waiting for data, the mobile cards stay available and the empty state stays hidden.
+  // Unavailable shows every project again -> focus rescues to activeBtn.
+  handle.render("unavailable", snap(one), NOW, "alpha");
+  assert.ok("hidden" in tray.attrs);
+  assert.equal(doc.activeElement, activeBtn, "focus rescued when the tray hides");
+
+  // 5. While waiting for data, the mobile cards stay available.
   handle.render("connected", null, NOW, "alpha");
   assert.ok("hidden" in tray.attrs);
   const cards = find((n) => n.attrs?.class === "flow-card", handle.root);
   assert.equal(cards.length, watchKeys.length);
   assert.ok(cards.every((card) => !("hidden" in card.attrs)));
-  assert.ok("hidden" in find((n) => n.attrs?.class === "flow-cards-empty", handle.root)[0].attrs);
 });
 
-test("v3 geometry: watchdogReturnGeometry clears ALL agent boxes, project cards, and ALL project/hub pills across lanes 0..5 & projects 6..8", () => {
+test("v3 geometry: watchdogReturnGeometry clears ALL agent boxes, project cards, and ALL project/hub pills across lanes 0..5 & projects 1..4, 6..8", () => {
   assert.equal(GATE_X, 918);
   assert.equal(PILL_GAP, 54);
   const maxPillW = Math.round(28 * 8.2 + 28); // worst-case 28-char pill width (258 px)
@@ -288,13 +297,13 @@ test("v3 geometry: watchdogReturnGeometry clears ALL agent boxes, project cards,
   };
 
   for (let lanes = 0; lanes <= 5; lanes++) {
-    for (const projects of [6, 7, 8]) {
+    for (const projects of [1, 2, 3, 4, 6, 7, 8]) {
       const layout = flowLayout(lanes, projects);
       const slots = new Map(Array.from({ length: lanes }, (_, s) => [`lane-${s}`, s]));
       const agents = ["neon", "claude", "codex", ...slots.keys()];
       const agentBoxes = agents.map((id) => agentBox(id, slots.get(id)));
       const projectBoxes = Array.from({ length: projects }, (_, i) => ({
-        x: 956, y: 60 + i * layout.step - 38, w: 200, h: layout.cardH,
+        x: 956, y: layout.projectTop + i * layout.step - 38, w: 200, h: layout.cardH,
       }));
       // Build worst-case pill boxes for every agent -> every project and both core hubs.
       const pillBoxes = [];
@@ -346,6 +355,54 @@ test("v3 geometry: watchdogReturnGeometry clears ALL agent boxes, project cards,
       }
     }
   }
+});
+
+test("v3 geometry: a project stack shorter than the canvas is centred; cards, gates and link ends follow projectTop", () => {
+  const margins = (lanes, projects) => {
+    const { projectTop, step, cardH, height } = flowLayout(lanes, projects);
+    const top = projectTop - 38;
+    return [top, height - (top + (projects - 1) * step + cardH)];
+  };
+  for (let lanes = 0; lanes <= 5; lanes++) {
+    for (let projects = 1; projects <= 8; projects++) {
+      const [top, bottom] = margins(lanes, projects);
+      assert.ok(Math.abs(top - bottom) <= 1 && top >= 22 && bottom >= 21, `lanes=${lanes} projects=${projects}: ${top}/${bottom}`);
+      if (projects >= 6) assert.equal(flowLayout(lanes, projects).projectTop, 60, `lanes=${lanes} projects=${projects}`);
+    }
+  }
+  assert.equal(flowLayout(0, 6).projectTop, 60);
+  assert.equal(flowLayout(0, 1).projectTop, 310);
+
+  // Rendered: two projects and one dynamic lane.
+  const { doc, find } = fakeDom();
+  const handle = createFlowMap(() => {}, doc);
+  const desk = (extras) => ({ claude: { active: false }, agents: [], delegations: [], roles: { ...quietRoles(), extras } });
+  const snapshot = officeSnapshot({ observedAt: at(NOW - 2000), replaceCatalog: true,
+    catalog: [{ id: "my-app", name: "My App" }, { id: "my-api", name: "My API" }],
+    projects: { "my-app": desk([extra("aa")]), "my-api": desk([extra("aa")]) } }, NOW);
+  handle.render("connected", snapshot, NOW, "my-app");
+  const [svg] = find((n) => n.tag === "svg", handle.root);
+  const layout = flowLayout(1, 2);
+  assert.ok(layout.projectTop > 60);
+  assert.equal(svg.attrs.viewBox, `0 0 1180 ${layout.height}`);
+  const slots = new Map([["aa", 0]]);
+  ["my-app", "my-api"].forEach((id, i) => {
+    const cy = layout.projectTop + i * layout.step;
+    const [node] = find((n) => n.attrs?.class === "flow-node" && n.attrs["data-id"] === id, svg);
+    const [box] = find((n) => n.attrs?.class === "flow-node-box", node);
+    assert.deepEqual([Number(box.attrs.y), Number(box.attrs.height)], [cy - 38, layout.cardH], `${id} card`);
+    const [diamond] = find((n) => n.attrs?.class === "flow-diamond" && n.attrs["data-project"] === id, svg);
+    assert.equal(Number(find((n) => n.attrs?.class === "flow-diamond-dot", diamond)[0].attrs.cy), cy, `${id} gate`);
+    const links = find((n) => n.attrs?.class === "flow-link" && n.attrs["data-to"] === id, svg)
+      .filter((n) => find((kid) => kid.attrs?.class === "flow-port flow-port-end", n).length);
+    assert.equal(links.length, 4, `${id} has a link from every agent`);
+    for (const link of links) {
+      const from = link.attrs["data-from"];
+      const [port] = find((n) => n.attrs?.class === "flow-port flow-port-end", link);
+      assert.equal(Number(port.attrs.cy), linkGeometry(from, id, i, layout, slots).end[1], `${from}->${id} end`);
+      assert.ok(Number(port.attrs.cy) > cy - 38 && Number(port.attrs.cy) < cy - 38 + layout.cardH, `${from}->${id} meets its card`);
+    }
+  });
 });
 
 test("v3 left edge: accent bars sit inside the rounded border and end ports dock wholly outside their target card", () => {
@@ -401,7 +458,7 @@ test("v3 polish: unnumbered column heads; green fill is reserved for live work, 
   assert.doesNotMatch(css, /\.flow-stage-step\[data-stage-state="ok"\][^{]*\{[^}]*background/, "no fill on a steady stage");
 });
 
-test("v3 polish: under \"Running only\" every project without a running card stays reachable in the tray", () => {
+test("v3 polish: under \"Active only\" every project left off the canvas stays reachable in the tray", () => {
   const { doc, find } = fakeDom();
   const selected = [];
   const handle = createFlowMap((id) => selected.push(id), doc);
@@ -410,26 +467,21 @@ test("v3 polish: under \"Running only\" every project without a running card sta
   const chips = () => find((n) => n.attrs?.class === "flow-quiet-chip", tray);
   const hiddenCards = () => find((n) => n.attrs?.class === "flow-card" && "hidden" in n.attrs, handle.root).map((n) => n.attrs["data-project"]);
   handle.render("connected", snap(LIVE), NOW, "alpha");
-  find((n) => n.attrs?.class === "flow-active-filter", handle.root)[0].listeners.click();
   assert.deepEqual(chips().map((c) => c.attrs["data-project"]), hiddenCards());
-  assert.ok(hiddenCards().includes("beta"), "the recent project's card is hidden, so its chip matters");
-  assert.deepEqual([label.textContent, tray.attrs["aria-label"]], ["Inactive projects:", "Inactive projects"]);
-  chips().find((c) => c.attrs["data-project"] === "beta").listeners.click();
-  assert.deepEqual(selected, ["beta"], "the recent project is selectable");
+  assert.deepEqual(hiddenCards(), ["delta", "epsilon"], "the recent and gated projects stay on the map");
+  assert.deepEqual([label.textContent, tray.attrs["aria-label"]], ["Quiet projects (2):", "Quiet projects"]);
+  chips().find((c) => c.attrs["data-project"] === "delta").listeners.click();
+  assert.deepEqual(selected, ["delta"], "an off-canvas project is selectable");
 
-  handle.render("connected", snap(), NOW, "alpha");
-  assert.deepEqual([label.textContent, tray.attrs["aria-label"]], ["Quiet projects:", "Quiet projects"]);
+  const alpha = { roles: { ...quietRoles(), claude: { active: true, workers: 1 } } };
+  handle.render("connected", snap({ alpha, epsilon: { roles: { ...quietRoles(), neon: { active: false, partial: true } } } }), NOW, "alpha");
+  assert.equal(find((n) => n.attrs?.class === "flow-node" && n.attrs["data-id"] === "neon", handle.root)[0].attrs["data-tone"], "unknown");
+  assert.deepEqual([label.textContent, tray.attrs["aria-label"]], ["Inactive projects (5):", "Inactive projects"]);
 
-  handle.render("connected", snap({ epsilon: { roles: { ...quietRoles(), neon: { active: false, partial: true } } } }), NOW, "alpha");
-  const nodes = find((n) => n.attrs?.class === "flow-node", handle.root);
-  assert.equal(nodes.find((n) => n.attrs["data-id"] === "neon").attrs["data-tone"], "unknown");
-  assert.ok(nodes.filter((n) => n.attrs["data-kind"] === "project").every((n) => n.attrs["data-tone"] === "quiet"));
-  assert.deepEqual([label.textContent, tray.attrs["aria-label"]], ["Inactive projects:", "Inactive projects"]);
-
-  handle.render("connected", snap({ epsilon: { partial: ["agents"] } }), NOW, "alpha");
+  handle.render("connected", snap({ alpha, epsilon: { partial: ["agents"] } }), NOW, "alpha");
   assert.equal(find((n) => n.attrs?.class === "flow-card" && n.attrs["data-project"] === "epsilon", handle.root)[0].attrs["data-tone"], "unknown");
   assert.ok(chips().some((c) => c.attrs["data-project"] === "epsilon"), "a partly read project is listed");
-  assert.equal(label.textContent, "Inactive projects:");
+  assert.equal(label.textContent, "Inactive projects (5):");
 });
 
 test("v3 polish: the bus spine ends at the Codex hub even when dynamic lanes are drawn", () => {
@@ -525,7 +577,6 @@ test("v3 security & colliding ids: credential-shaped catalog names rejected; col
     alpha: { roles: { ...quietRoles(), extras: [extra("fable", { startedAt: at(NOW - 60_000) })] } },
   }, { catalog: [secretCatalog[2]] });
   handle.render("connected", s2, NOW, "alpha");
-  find((n) => n.attrs?.class === "flow-active-filter", handle.root)[0].listeners.click();
   const quietIds = find((n) => n.attrs?.class === "flow-quiet-chip", handle.root).map((c) => c.attrs["data-project"]);
   assert.ok(quietIds.includes("fable"), "discovered project with colliding lane id works in quiet tray");
 });
@@ -679,15 +730,14 @@ test("polish: the stage frame wraps header and canvas, carries --flow-aspect, an
   assert.match(css, /\.flow-stage-step \{[^}]*padding:4px 9px;/);
   assert.match(css, /\.flow-stage \{ padding:6px 8px;/);
   assert.match(css, /\.flow-stage-head \{[^}]*padding:0 0 4px;/);
-  assert.match(css, /@media \(min-width:761px\) \{\s*\.flow-stage-frame \{ width:100%; max-width:min\(100%, calc\(\(100vh - 270px\) \* var\(--flow-aspect, 1\.903\)\)\); margin-inline:auto; \}/);
-  assert.doesNotMatch(css, /max\(680px/, "no width floor may override the viewport-height cap");
-  // At 1440 × 900 the frame is (900 - 270) * aspect wide, so its canvas is at most 630 tall for every topology (6 projects stay full width).
-  for (const [lanes, projects, wide] of [[0, 6, true], [0, 8, false], [4, 8, false]]) {
+  assert.match(css, /@media \(min-width:761px\) \{\s*\.flow-stage-frame \{ width:100%; max-width:max\(min\(100%, 840px\), min\(100%, calc\(\(100vh - 270px\) \* var\(--flow-aspect, 1\.903\)\)\)\); margin-inline:auto; \}/);
+  // At 1440 × 900 compact maps fit the 630 px of height; taller ones hold the 840 px floor and scroll instead.
+  for (const [lanes, projects, width, fits] of [[0, 6, 994, true], [0, 8, 907, true], [4, 8, 840, false], [5, 10, 840, false]]) {
     const { height } = flowLayout(lanes, projects);
     const column = 1440 - 52 - 372 - 22; // main padding, detail panel and gap leave the map column
-    const frameWidth = Math.min(column, (900 - 270) * (1180 / height));
-    assert.equal(frameWidth * (height / 1180) <= 630.0001, true, `${projects} projects + ${lanes} lanes fit the height`);
-    assert.equal(frameWidth === column, wide, `${projects} projects + ${lanes} lanes width`);
+    const frameWidth = Math.max(Math.min(column, 840), Math.min(column, (900 - 270) * (1180 / height)));
+    assert.equal(Math.round(frameWidth), width, `${projects} projects + ${lanes} lanes width`);
+    assert.equal(frameWidth * (height / 1180) <= 630.0001, fits, `${projects} projects + ${lanes} lanes height`);
   }
   assert.equal(flowLayout(4, 8).height, 1588);
   assert.doesNotMatch(css, /(?<!text-)transform|transition|purple|violet|blur\(|radial-gradient/);

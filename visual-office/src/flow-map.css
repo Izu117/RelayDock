@@ -114,11 +114,11 @@
 /* Blueprint 2.5D stage + 4-column aligned blueprint header bar. */
 .flow-stage { padding:6px 8px; border:1px solid var(--rule); border-radius:9px; background:var(--paper); box-shadow:var(--iso-stage-shadow); }
 /* Header and canvas share this frame, so the four column headers stay aligned with the canvas at any width. From 761px up the frame
-   is capped by viewport height (--flow-aspect = viewBox width / height): six projects stay full width, eight fit at 1440 × 900,
-   and a tall dynamic-lane map narrows rather than overflowing the viewport height (no width floor). */
+   is capped by viewport height (--flow-aspect = viewBox width / height): six projects stay full width and eight fit at 1440 × 900.
+   The cap never goes under 840px (or the whole column, if narrower): a taller map scrolls with the page instead of shrinking. */
 .flow-stage-frame { min-width:0; }
 @media (min-width:761px) {
-  .flow-stage-frame { width:100%; max-width:min(100%, calc((100vh - 270px) * var(--flow-aspect, 1.903))); margin-inline:auto; }
+  .flow-stage-frame { width:100%; max-width:max(min(100%, 840px), min(100%, calc((100vh - 270px) * var(--flow-aspect, 1.903)))); margin-inline:auto; }
 }
 .flow-stage-head { display:grid; grid-template-columns:27.97% 44.07% 9.00% 18.96%; align-items:center; padding:0 0 4px; margin-bottom:2px; border-bottom:1px solid var(--rule); color:var(--quiet); font-family:Consolas, "Cascadia Mono", monospace; font-size:11px; font-weight:700; letter-spacing:.08em; text-transform:uppercase; }
 .flow-col-hdr { min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
@@ -149,7 +149,7 @@
 /* An unrelated quiet route never gets brighter than at rest just because something else is spotlit. */
 .flow-svg[data-focus] .flow-link[data-state="quiet"] { opacity:.055; }
 .flow-svg[data-focus] .flow-link[data-lit][data-state="quiet"] { opacity:.55; }
-/* "Running only": quiet routes disappear (spotlit or not), recent ones and quiet projects step back. */
+/* "Active only": quiet routes disappear (spotlit or not), recent ones and quiet projects step back. */
 .flow-svg[data-active-only="true"] .flow-link[data-state="quiet"] { opacity:0; pointer-events:none; }
 .flow-svg[data-active-only="true"][data-focus] .flow-link[data-state="quiet"] { opacity:0; }
 .flow-svg[data-active-only="true"] .flow-link[data-state="recent"] { opacity:.28; }
@@ -161,7 +161,6 @@
 .flow-svg[data-active-only="true"] .flow-node[data-kind="project"][data-tone="quiet"]:is(:hover, :focus-visible, [aria-pressed="true"]) .flow-node-name { fill:var(--ink); }
 .flow-svg[data-active-only="true"] .flow-node[data-kind="project"][data-tone="quiet"] :is(.flow-node-depth-b, .flow-node-depth-r, .flow-node-bevel, .flow-node-drop) { opacity:.35; }
 .flow-svg[data-active-only="true"] .flow-node[data-kind="project"][data-tone="quiet"]:is(:hover, :focus-visible, [aria-pressed="true"]) :is(.flow-node-depth-b, .flow-node-depth-r, .flow-node-bevel, .flow-node-drop) { opacity:1; }
-.flow-cards[data-active-only="true"] .flow-card[data-tone="quiet"] { display:none; }
 
 .flow-beams { pointer-events:none; }
 /* Light beam A → B: three stacked copies of the trace (pathLength 100) carry one 18-unit dash. The gap (200) is longer
@@ -344,7 +343,7 @@
 /* "IDE open" presence on the desktop project node: muted ink in every tone, static, never a running signal. */
 .flow-project-ide { fill:var(--quiet); font-size:11.5px; font-weight:600; }
 
-/* Compact quick-jump strip for quiet projects while "Running only" is active. */
+/* Compact quick-jump strip for the projects "Active only" leaves off the canvas. */
 .flow-quiet-tray { display:flex; flex-wrap:wrap; align-items:center; gap:6px 8px; margin-top:10px; padding:7px 11px; border:1px solid var(--rule); border-radius:7px; background:var(--surface); }
 .flow-quiet-tray[hidden] { display:none; }
 .flow-quiet-label { color:var(--quiet); font-size:12.5px; font-weight:650; }
@@ -371,9 +370,7 @@
 .flow-card > :not(.flow-card-lamp) { grid-column:2; overflow-wrap:anywhere; }
 .flow-card:hover, .flow-card[aria-pressed="true"] { background:var(--active); border-color:var(--line); }
 /* `display:grid` above would otherwise beat the hidden attribute. */
-.flow-card[hidden], .flow-cards-empty[hidden] { display:none; }
-/* Stands in for the list when nothing runs, about one card tall, so the content below does not jump far. */
-.flow-cards-empty { display:grid; place-items:center; min-height:56px; padding:7px 12px; border:1px dashed var(--line-strong); border-radius:5px; background:var(--surface); color:var(--quiet); font-size:13.5px; text-align:center; }
+.flow-card[hidden] { display:none; }
 .flow-card-lamp { grid-row:1 / span 6; width:9px; height:9px; border:1px solid var(--dot); border-radius:50%; }
 .flow-card[data-tone="running"] .flow-card-lamp { background:var(--claude); border-color:var(--claude); }
 .flow-card[data-tone="recent"] .flow-card-lamp { background:var(--recent); border-color:var(--recent-rule); }

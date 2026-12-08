@@ -54,7 +54,7 @@ Re-running `Start-VisualOffice.ps1` while the server is already running does **n
 ## Views & Routes
 
 - `/` — **Work Board (`Work Board`):** KPI strip, active project decks, latest dispatches, 2-layer project detail panel, and session event feed.
-- `/?view=map` — **Signal Flow Map v3 (`Signal Flow Map`):** 4-stage live Step Rail, Architectural Dispatch Bus, execution lanes, Diamond Gates (`◇`), perimeter Watchdog return paths, `"Running only"` active-only filter, and built-in `"Preview flow"` demo mode.
+- `/?view=map` — **Signal Flow Map v3 (`Signal Flow Map`):** 4-stage live Step Rail, Architectural Dispatch Bus, execution lanes, Diamond Gates (`◇`), perimeter Watchdog return paths, default `"Active only"` SVG compaction with vertical project centering, right-rail `"Tracked projects"` switchboard drawer, and built-in `"Preview flow"` demo mode.
 - `/?theme=light` / `/?theme=dark` — Explicit Light (Editorial Blueprint) or Dark (Telemetry) theme override.
 - `/?phase4a-runner` / `/?phase4a-smoke` — Isolated synthetic fixture runner page (real repository execution remains locked).
 

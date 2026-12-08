@@ -1667,25 +1667,48 @@ export function watchProjects({
   const hygieneCheckouts = new Map();
   roots = replaceDefaults ? new Map() : new Map(roots);
   const known = new Set([...roots.values()].map(workspaceKey));
-  const add = (items) => {
+  const knownBrains = new Set();
+  const knownCheckouts = new Set(known);
+  const worktreesByRoot = new Map();
+  const registeredWorktrees = (root) => {
+    if (worktreesByRoot.has(root)) return worktreesByRoot.get(root);
+    let worktrees;
+    try { worktrees = listWorktrees(root, now); } catch { /* root-only on failure */ }
+    const paths = Array.isArray(worktrees) ? worktrees.filter((path) => typeof path === "string" && path) : [];
+    worktreesByRoot.set(root, paths);
+    return paths;
+  };
+  const claimWorktrees = (root) => {
+    for (const path of registeredWorktrees(root)) knownCheckouts.add(workspaceKey(path));
+  };
+  const add = (items, fromBrain = false) => {
     for (const item of items) {
       if (catalog.length >= PROJECTS_MAX) break;
       const { id, name, brain, hygieneCheckout } = item ?? {};
       const root = localWorkspace(item?.root);
+      const key = workspaceKey(root);
       if (!root || typeof id !== "string" || !AGENT_ID.test(id) || PROJECT_RESERVED_IDS.has(id) || projectSecretShaped(id) ||
-          typeof name !== "string" || projectSecretShaped(name) || roots.has(id) || known.has(workspaceKey(root))) continue;
+          typeof name !== "string" || projectSecretShaped(name) || roots.has(id) || known.has(key)) continue;
+      const brainKey = typeof brain === "string" ? brain.toLowerCase() : undefined;
+      if (fromBrain && (knownCheckouts.has(key) || knownBrains.has(brainKey))) continue;
       const label = name.replace(/[^\p{L}\p{N} ._()-]+/gu, " ").trim();
       if (!/^[\p{L}\p{N}][\p{L}\p{N} ._()-]{0,47}$/u.test(label)) continue;
-      known.add(workspaceKey(root));
+      known.add(key);
+      knownCheckouts.add(key);
       roots.set(id, root);
       configuredIds.add(id);
       const entry = { id, name: label };
       if (safeWorkspace(root) && !root.split(/[\\/]/).some(projectSecretShaped)) entry.root = root;
-      if (typeof brain === "string" && PROJECT_BRAIN.test(brain) && !projectSecretShaped(brain)) {
+      if (brainKey && PROJECT_BRAIN.test(brain) && !projectSecretShaped(brain)) {
         brainNames.set(id, brain);
+        if (!fromBrain) knownBrains.add(brainKey);
         entry.brain = brain;
       }
-      if (hygieneCheckout) hygieneCheckouts.set(id, hygieneCheckout);
+      if (hygieneCheckout) {
+        hygieneCheckouts.set(id, hygieneCheckout);
+        knownCheckouts.add(workspaceKey(hygieneCheckout));
+      }
+      if (fromBrain) claimWorktrees(root);
       catalog.push(entry);
     }
   };
@@ -1693,7 +1716,10 @@ export function watchProjects({
   if (defaultRoots && !replaceDefaults) {
     try {
       const found = discover?.(now);
-      if (Array.isArray(found)) add(found);
+      if (Array.isArray(found) && found.length) {
+        for (const root of roots.values()) claimWorktrees(root);
+        add(found, true);
+      }
     } catch { /* An unavailable index does not prevent session discovery. */ }
   }
   const autoDiscovered = defaultRoots && !catalog.length;
@@ -1705,10 +1731,8 @@ export function watchProjects({
   try { brain = sharedBrain?.(now, brainNames); } catch { brain = undefined; }
   const notes = brain?.available === true && brain.projects && typeof brain.projects === "object" ? brain.projects : {};
   const watchedRoots = new Map([...roots].map(([id, root]) => {
-    let worktrees;
-    try { worktrees = listWorktrees(root, now); } catch { /* root-only on failure */ }
-    const aliases = Array.isArray(worktrees) ? worktrees.filter((path) => typeof path === "string" && path &&
-      (!autoDiscovered || !known.has(workspaceKey(path)))) : [];
+    const worktrees = registeredWorktrees(root);
+    const aliases = autoDiscovered ? worktrees.filter((path) => !known.has(workspaceKey(path))) : worktrees;
     return [id, [root, ...aliases]];
   }));
   let snapshot;

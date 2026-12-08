@@ -2,6 +2,9 @@ import "./office-board.css";
 import "./flow-map.css";
 import "./neon-composer.css";
 import "./motion-craft.css";
+import "./project-switchboard.css";
+import { createProjectSwitchboard, isActiveItem, type SwitchboardItem } from "./project-switchboard.ts";
+import { effectiveMuted, filterMutedSnapshot, saveMutedProjects, savedMutedProjects } from "./project-prefs.ts";
 import { RECONNECT_GRACE_MS, createLocalClock, createWatchFeed } from "./watch-feed.ts";
 import { SPARK_MINUTES, boardRooms, boardTelemetry, boardView, createSessionTelemetry, matchesProject, matchesProjectFilter, projectDetail, projectStats,
   type ActiveCard, type BoardKpis, type BoardProject, type BoardView, type BrainDetail, type LaneStatus, type ProjectFilter, type ProjectStats } from "./board-model.ts";
@@ -21,8 +24,8 @@ import { tabTitle } from "./tab-title.ts";
 
 // The office page (/, /?scene=board and the retired 2d/v1/v2/studio aliases): read-only, laid out as
 // projects | active projects and latest handoffs | selected project, or (/?view=map) as the signal flow map beside the same
-// selected-project panel. No dispatch, no chat, no writes; the only stored values are the theme choice (theme.ts) and the
-// flow map's motion opt-in (motion-pref.ts).
+// selected-project panel. No dispatch, no chat, no writes; the only stored values are the theme choice (theme.ts), the
+// flow map's motion opt-in (motion-pref.ts) and the muted project ids (project-prefs.ts).
 const VIEW_TITLES: Record<OfficeView, string> = { board: "Work Board", map: "Signal Flow Map" };
 let theme: Theme = resolveTheme(location.search, savedTheme());
 applyTheme(theme);
@@ -47,6 +50,7 @@ document.body.innerHTML = `
       <h1>Work Board</h1>
       <div class="board-heading-meta">
         <button type="button" class="neon-composer-trigger" aria-haspopup="dialog" aria-controls="neon-composer" title="Neon Composer (N)" aria-keyshortcuts="N">Neon Composer</button>
+        <button type="button" class="ps-trigger" aria-expanded="false" aria-controls="project-switchboard" title="Choose which projects to track" disabled><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4.5h5.5m4 0H14M2 11.5h2.5m4 0H14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><circle cx="9.5" cy="4.5" r="2" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="6.5" cy="11.5" r="2" fill="none" stroke="currentColor" stroke-width="1.4"/></svg><span>Tracked</span><span class="ps-trigger-badge" hidden></span></button>
         <button type="button" class="board-gates" aria-controls="board-detail-title" title="Jump to a project with pending gates (G)" aria-keyshortcuts="G" hidden></button>
         <p class="board-sync">No data yet.</p>
       </div>
@@ -91,7 +95,9 @@ document.body.innerHTML = `
           <p class="board-empty" hidden></p>
         </section>
       </div>
-      <section class="board-detail" aria-labelledby="board-detail-title">
+      <section class="board-detail" aria-labelledby="board-detail-title" data-drawer="detail">
+        <div class="board-detail-stage">
+        <div class="board-detail-pane">
         <div class="board-section-heading"><h2 id="board-detail-title">Project details</h2></div>
         <div class="board-detail-head" hidden><h3></h3><p class="board-status"></p></div>
         <div class="board-actions">
@@ -101,6 +107,8 @@ document.body.innerHTML = `
           <span class="board-sr-only" role="status" aria-live="polite"></span>
         </div>
         <div class="board-detail-body" aria-live="polite"></div>
+        </div>
+        </div>
       </section>
     </div>
     <section class="board-events" aria-labelledby="board-events-title">
@@ -162,6 +170,13 @@ let selected = projects[0].id;
 let selectionSeq = 0;
 const navButtons = new Map<string, HTMLButtonElement>();
 
+// Muted projects are left out of every list, count and the map. The selected project is always a tracked one, so the
+// detail panel and copy buttons read the feed directly.
+let mutedProjects = savedMutedProjects();
+const viewSnapshot = () => filterMutedSnapshot(feed.snapshot, mutedProjects);
+const allProjects = () => boardRooms(roomsFor(feed.snapshot));
+const hiddenProjects = (): ReadonlySet<string> => feed.snapshot ? effectiveMuted(allProjects().map((room) => room.id), mutedProjects) : new Set();
+
 function addNavButton(room: RoomConfig): void {
   const indicator = el("span", { class: "board-indicator", attrs: { "aria-hidden": "true" }, data: { tone: "unknown" } });
   const label = el("span", { class: "board-room-state" });
@@ -182,7 +197,7 @@ function roomButtonForFocus(id: string): HTMLButtonElement | undefined {
 
 /** Keep the navigation in the same order as the snapshot and number shortcuts. */
 function syncProjects(): void {
-  const next = boardRooms(roomsFor(feed.snapshot));
+  const next = boardRooms(roomsFor(typeof viewSnapshot === "function" ? viewSnapshot() : feed.snapshot));
   const sameIds = next.map((room) => room.id).join("\n") === projects.map((room) => room.id).join("\n");
   if (sameIds && next.every((room, index) => room.name === projects[index].name)) return;
   const active = document.activeElement;
@@ -227,9 +242,14 @@ function select(id: string): void {
 }
 // Built once, outside render(): a poll never recreates it after it is dismissed.
 mountLegacyNotice(main, routeFor(location.search).legacy, () => (view === "map" ? viewButtons.get("map") : navButtons.get(selected)));
+/** A project the user asked for: the Tracked drawer gets out of the way. Automatic re-selection uses select(). */
+function pick(id: string): void {
+  switchboard.close(false);
+  select(id);
+}
 document.addEventListener("click", (event) => {
   const target = (event.target as Element).closest<HTMLElement>("button[data-room]");
-  if (target?.dataset.room) select(target.dataset.room);
+  if (target?.dataset.room) pick(target.dataset.room);
 });
 
 // The filter hides sidebar buttons in place so project order and shortcut numbers stay fixed.
@@ -303,7 +323,7 @@ function paintGates(): void {
 function gotoNextGate(): boolean {
   if (!gatePillEnabled(feed.connection, pendingGateProjects(projects, feed.snapshot).length)) return false;
   const next = nextPendingGateProject(projects, feed.snapshot, selected);
-  if (next) select(next);
+  if (next) pick(next);
   return true;
 }
 gatesPill.addEventListener("click", gotoNextGate);
@@ -368,7 +388,8 @@ let seenEvents: ReadonlySet<string> = new Set();
 function paintEvents(): void {
   const tracked = freshEventIds(seenEvents, events.events());
   seenEvents = tracked.seen;
-  const list = visibleEvents(view, flowMap.demo, events.events(), demoSince);
+  const hidden = hiddenProjects();
+  const list = visibleEvents(view, flowMap.demo, events.events().filter((event) => !hidden.has(event.projectId)), demoSince);
   const now = Date.now();
   const rows = list.map((event) => ({ ...event, id: eventId(event), time: activityTime(event.at, now) }));
   const key = JSON.stringify(rows.map((row) => [row.id, row.time, row.text, row.demo, row.seed]));
@@ -406,7 +427,7 @@ composerTrigger.addEventListener("click", () => {
 // One page, two layouts. Switching keeps the selection and the poller, and only rewrites the `view` query parameter.
 const initialMotionOverride = resolveMotionOverride(location.search, savedMotionOverride());
 applyMotionOverride(initialMotionOverride);
-const flowMap = createFlowMap(select, document, (demo) => {
+const flowMap = createFlowMap(pick, document,(demo) => {
   if (demo) demoSince = Date.now();
   paintEvents();
   paintComposerTelemetry();
@@ -442,6 +463,50 @@ function setView(next: OfficeView, updateUrl: boolean): void {
 }
 for (const [id, button] of viewButtons) button.addEventListener("click", () => { if (id !== view) setView(id, true); });
 
+// Tracked projects. The drawer lists every project, muted ones included, with its live state.
+const trackedTrigger = $<HTMLButtonElement>(".ps-trigger");
+const trackedBadge = $(".ps-trigger-badge");
+function switchboardItems(): SwitchboardItem[] {
+  if (!feed.snapshot) return [];
+  const hidden = hiddenProjects();
+  return boardView(feed.connection, feed.snapshot, Date.now(), allProjects()).projects.map((project) => ({
+    id: project.id, name: project.name, tone: project.tone, statusText: project.label, gateCount: project.gateCount ?? 0, tracked: !hidden.has(project.id),
+  }));
+}
+/** Applies a choice about the listed projects; ids muted earlier that are not listed right now stay remembered. */
+function setMuted(hidden: readonly string[]): void {
+  const listed = new Set(allProjects().map((room) => room.id));
+  mutedProjects = new Set([...hidden, ...[...mutedProjects].filter((id) => !listed.has(id))]);
+  saveMutedProjects(mutedProjects);
+  render();
+  paintSelection();
+}
+const switchboard = createProjectSwitchboard({
+  onToggle: (id, tracked) => {
+    const hidden = new Set(hiddenProjects());
+    if (tracked) hidden.delete(id);
+    else hidden.add(id);
+    setMuted([...hidden]);
+  },
+  onSetAll: () => setMuted([]),
+  onOnlyActive: () => setMuted(switchboardItems().filter((item) => !isActiveItem(item)).map((item) => item.id)),
+  host: $(".board-detail"),
+  detailPane: $(".board-detail-pane"),
+  trigger: trackedTrigger,
+});
+$(".board-detail-stage").append(switchboard.panel);
+function paintTracked(): void {
+  const items = switchboardItems();
+  const tracked = items.filter((item) => item.tracked).length;
+  const filtered = tracked < items.length;
+  trackedTrigger.disabled = items.length === 0;
+  setData(trackedTrigger, "filtered", String(filtered));
+  trackedBadge.hidden = !filtered;
+  setText(trackedBadge, filtered ? `${tracked}/${items.length}` : "");
+  switchboard.update(items, { live: feed.connection === "connected" });
+}
+trackedTrigger.addEventListener("click", () => switchboard.toggle(trackedTrigger));
+
 // Single-key shortcuts (shortcuts.ts). A key is consumed only when it actually did something.
 let projectIds = projects.map((room) => room.id);
 // N and / wait for keyup because Chromium can insert the shortcut character into a field focused during keydown.
@@ -449,6 +514,12 @@ let pendingComposerKey: string | null = null;
 let pendingFilterKey = false;
 document.addEventListener("keydown", (event) => {
   const composerOpen = document.querySelector(".neon-composer[open]") !== null;
+  if (switchboard.isOpen()) {
+    // Escape closes the drawer unless something nearer already used it.
+    if (event.key === "Escape" && !composerOpen && !event.defaultPrevented && !event.isComposing) return switchboard.close();
+    // Single-key shortcuts stay quiet while focus is in the drawer.
+    if (switchboard.panel.contains(event.target as Node)) return;
+  }
   const action = resolveShortcut(event, { composerOpen, projectIds });
   if (!action) return;
   if (action.kind === "next-gate" && !gotoNextGate()) return;
@@ -458,7 +529,7 @@ document.addEventListener("keydown", (event) => {
   event.preventDefault();
   if (action.kind === "composer") pendingComposerKey = event.key.toLowerCase();
   else if (action.kind === "toggle-view") setView(view === "map" ? "board" : "map", true);
-  else if (action.kind === "select-project") select(action.projectId);
+  else if (action.kind === "select-project") pick(action.projectId);
   else if (action.kind === "focus-filter") pendingFilterKey = true;
 });
 document.addEventListener("keyup", (event) => {
@@ -484,7 +555,7 @@ function paintTitle(): void {
 }
 // The hidden map is not repainted, so its beams are parked rather than left running out of sight.
 function paintMap(): void {
-  if (view === "map") flowMap.render(feed.connection, feed.snapshot, Date.now(), selected);
+  if (view === "map") flowMap.render(feed.connection, viewSnapshot(), Date.now(), selected);
   else flowMap.stopMotion();
 }
 
@@ -879,8 +950,14 @@ function brainSection(brain: BrainDetail | null, moreOpen = false): HTMLElement 
 /** Everything whose wording moves with the clock; it repaints from the last snapshot and reads nothing. */
 function paintTimed(): void {
   const now = Date.now();
-  const board = boardView(feed.connection, feed.snapshot, now, projects);
-  const telemetry = boardTelemetry(feed.connection, feed.snapshot, now, projects, session);
+  const snapshot = viewSnapshot();
+  const hidden = hiddenProjects();
+  // The page-wide finished-run count leaves muted projects out; their history is kept for when they return.
+  const tracked = { ...session, completed: (id?: string) =>
+    id === undefined ? [...hidden].reduce((total, muted) => total - session.completed(muted), session.completed()) : session.completed(id) };
+  const board = boardView(feed.connection, snapshot, now, projects);
+  const telemetry = boardTelemetry(feed.connection, snapshot, now, projects, tracked);
+  paintTracked();
   paintView(board);
   paintKpis(telemetry.kpis, feed.connection === "connected" && feed.snapshot !== null);
   paintCards(telemetry.activeCards, board.activeEmpty);

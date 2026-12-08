@@ -174,6 +174,57 @@ test("optional config routes notes and hygiene from explicit local paths and rej
   }
 });
 
+test("Shared Brain discovery skips claimed brains and checkouts while keeping explicit projects", (t) => {
+  const inputs = fixture(t);
+  const root = join(inputs.base, "projects", "Alpha");
+  const hygieneCheckout = join(inputs.base, "Alpha-wt", "feat");
+  const registeredCheckout = join(inputs.base, "Alpha-wt", "registered");
+  const otherCheckout = join(inputs.base, "Gamma-wt", "other");
+  const sharedBrainRoot = join(inputs.base, "brain-fixture");
+  for (const dir of [root, hygieneCheckout, registeredCheckout, otherCheckout, sharedBrainRoot]) {
+    mkdirSync(dir, { recursive: true });
+  }
+  const file = join(inputs.base, "office-projects.json");
+  writeFileSync(file, JSON.stringify({ sharedBrainRoot, projects: [
+    { id: "alpha", name: "Alpha", root, brain: "Alpha", hygieneCheckout },
+    { id: "gamma-local", name: "Gamma", root: inputs.cwd, brain: "Gamma" },
+    { id: "gamma-extra", name: "Gamma Extra", root: join(inputs.base, "alpha"), brain: "Gamma" },
+  ] }));
+  const index = [
+    [hygieneCheckout, "Alpha"],
+    [hygieneCheckout, "AlphaFeature"],
+    [registeredCheckout, "AlphaRegistered"],
+    [otherCheckout, "gAmMa"],
+    [join(inputs.base, "beta"), "Beta"],
+  ];
+  writeFileSync(join(sharedBrainRoot, "BRAIN_INDEX.md"),
+    index.map(([path, brain]) => `| \`${path}\` | [${brain}](handoffs/${brain}.md) |`).join("\n"));
+
+  const payload = watchProjects({ ...inputs, now, sharedBrainRoot, activity: new AgentActivity(),
+    officeProjects: createOfficeProjects({ file }), listWorktrees: (path) => path === root ? [registeredCheckout] : [] });
+  const expected = ["alpha", "gamma-local", "gamma-extra", "beta"];
+  assert.deepEqual(payload.catalog.map(({ id }) => id), expected);
+  assert.deepEqual(Object.keys(payload.projects), expected);
+});
+
+test("Shared Brain discovery keeps unrelated roots with the same unclaimed brain name", (t) => {
+  const inputs = fixture(t);
+  const root = join(inputs.base, "alpha");
+  const sibling = join(inputs.base, "beta");
+  const worktree = join(inputs.base, "alpha-wt");
+  mkdirSync(worktree);
+
+  const payload = watchProjects({ ...inputs, now, sharedBrainRoot: null, activity: new AgentActivity(),
+    discover: () => [
+      { id: "alpha", name: "Alpha", root, brain: "Example" },
+      { id: "beta", name: "Beta", root: sibling, brain: "Example" },
+      { id: "alpha-worktree", name: "Alpha Worktree", root: worktree, brain: "Example" },
+    ],
+    listWorktrees: (path) => path === root ? [worktree] : [],
+  });
+  assert.deepEqual(payload.catalog.map(({ id }) => id), ["alpha", "beta"]);
+});
+
 test("Shared Brain is opt-in and the RelayDock environment variable takes precedence", (t) => {
   const inputs = fixture(t);
   const { RELAYDOCK_SHARED_BRAIN_ROOT: current, IZU_SHARED_BRAIN_ROOT: legacy } = process.env;
