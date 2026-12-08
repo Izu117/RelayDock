@@ -1,6 +1,6 @@
 import { rooms, roomsFor, watchKeys, type RoomConfig } from "./office-rooms.ts";
 import { boardRooms, ideLabelOf, openIdes } from "./board-model.ts";
-import { deskRoles, unverifiedLanes, type Connection, type Desk, type OfficeSnapshot } from "./office-snapshot.ts";
+import { deskRoles, unverifiedLanes, type Connection, type Desk, type ExtraRole, type OfficeSnapshot, type Roles } from "./office-snapshot.ts";
 
 /**
  * Pure projection of the watcher snapshot for the signal flow map (/?view=map): the three core agent hubs plus any running or
@@ -29,10 +29,11 @@ export type AgentSpec = { id: AgentId; name: string; short: string; role: string
  * `focus` (live or preview, running only): what the agent is doing, taken from its longest-running labelled link
  * (project links first, then hub links). Always a fixed watcher label, never free text.
  */
-export type FlowAgent = AgentSpec & { tone: FlowTone; count: number; statusText: string; focus?: string } & Timer;
+export type FlowAgent = AgentSpec & { tone: FlowTone; count: number; statusText: string; focus?: string; workers?: number } & Timer;
 /** `ideLabel` (current data only): an open workspace. Display only; it never changes tone, agents, links or the summary. */
 export type FlowProject = { id: string; name: string; tone: FlowTone; activeAgents: AgentId[]; gateCount: number; shortStatus: string; ideLabel?: string };
-export type FlowLink = { id: string; from: AgentId; to: string; state: LinkState; label?: string } & Timer;
+/** `workers` (running project links only): parallel runs of that agent on that project, present only when above 1. */
+export type FlowLink = { id: string; from: AgentId; to: string; state: LinkState; label?: string; workers?: number } & Timer;
 export type FlowMap = {
   isDemo: boolean;
   connection: Connection;
@@ -58,7 +59,7 @@ export type FlowMap = {
   overflowWatchdogProjects?: string[];
 };
 /** `running` is 0 whenever the data cannot support a live claim. `summary` is the one-line tooltip. */
-export type FlowOverflow = { count: number; running: number; names: string[]; summary: string };
+export type FlowOverflow = { count: number; running: number; names: string[]; summary: string; workers?: number };
 /** Lane id → drawn slot, owned by one renderer so a lane keeps its place and hue while it stays drawn. */
 export type SlotMap = Map<string, number>;
 
@@ -84,7 +85,9 @@ export function formatElapsed(ms: number): string {
 /** One pill or focus line: the label, then the elapsed time when known ("Editing code · 01:24"). */
 export const timedText = (label: string, elapsedMs?: number): string => (elapsedMs === undefined ? label : `${label} · ${formatElapsed(elapsedMs)}`);
 
-type Run = { label?: string; startedAt?: number };
+type Run = { label?: string; startedAt?: number; workers?: number };
+/** A single run is never counted aloud: no "×1". */
+const parallel = (workers: number | undefined): { workers?: number } => (workers !== undefined && workers > 1 ? { workers } : {});
 /** A running link's label and timer; nothing when there is no label to show. */
 function annotate(run: Run | undefined, now: number): { label?: string } & Timer {
   if (!run?.label) return {};
@@ -126,6 +129,63 @@ const claudeModelShort = (model: string) => {
   return family ? titleCase(family[1]) : "Claude";
 };
 
+/** "high" → "High", "xhigh" → "XHigh". */
+export const effortName = (effort: string) => (/^x(?:low|high)$/.test(effort) ? "X" + titleCase(effort.slice(1)) : titleCase(effort));
+
+/** The (family, effort) a Claude run is told apart by, as the watcher's lane id; none when the model is not a known family. */
+function claudeVariant(model: string | undefined, effort: string | undefined): { id: string; family: string } | undefined {
+  const family = /^(?:claude-)?(opus|sonnet|haiku)(?:$|-)/i.exec(model ?? "")?.[1].toLowerCase() ?? (!model && effort ? "sonnet" : undefined);
+  return family ? { id: `model-claude-${family}${effort ? `-${effort}` : ""}`, family } : undefined;
+}
+
+const claudeRunning = ({ claude }: Roles) => claude.active || claude.workers > 0;
+
+/**
+ * One core Claude hub can name only one variant. When projects run different ones, the primary (the longest-running, so it
+ * does not flip between polls) stays on the hub and every other project's run moves to that variant's own lane, together
+ * with a Claude dispatch aimed at it. A lane the watcher already made for the primary variant folds back onto the hub.
+ */
+function splitClaudeVariants(views: Map<string, Roles | undefined>): void {
+  const runs = [...views.values()].flatMap((roles) => {
+    const variant = roles && claudeRunning(roles) ? claudeVariant(roles.claude.model, roles.claude.effort) : undefined;
+    return variant ? [{ id: variant.id, startedAt: roles!.claude.startedAt ?? Infinity }] : [];
+  });
+  const primary = runs.sort((a, b) => a.startedAt - b.startedAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))[0]?.id;
+  if (!primary) return;
+  const retarget = (neon: Roles["neon"], from: string, to: string): Roles["neon"] =>
+    neon.dispatch?.target === from ? { ...neon, dispatch: { ...neon.dispatch, target: to } } : neon;
+  for (const [key, roles] of views) {
+    if (!roles) continue;
+    let { neon, claude } = roles;
+    let extras = roles.extras ?? [];
+    const variant = claudeRunning(roles) ? claudeVariant(claude.model, claude.effort) : undefined;
+    if (variant && variant.id !== primary) {
+      const { workers, claudeWorkers: _, active: __, ...run } = claude;
+      const family = titleCase(variant.family);
+      const lane: ExtraRole = { ...run, ...parallel(workers), id: variant.id, name: `Claude · ${family}${claude.effort ? ` (${effortName(claude.effort)})` : ""}`,
+        short: family, role: "Dynamic model", provider: "claude", active: true };
+      extras = [...extras.filter((extra) => extra.id !== variant.id), lane];
+      neon = retarget(neon, "claude", variant.id);
+      claude = { active: false, workers: 0 };
+    }
+    const own = claudeRunning({ ...roles, claude }) ? undefined : extras.find((extra) => extra.id === primary);
+    if (own) {
+      const { id: _, name: __, short: ___, role: ____, provider: _____, workers, ...run } = own;
+      claude = { ...run, workers: workers ?? 0 };
+      extras = extras.filter((extra) => extra !== own);
+      neon = retarget(neon, primary, "claude");
+    }
+    views.set(key, { ...roles, neon, claude, extras });
+  }
+}
+
+/** Each listed desk's roles as the map draws them. `splitClaude` is off for readers that track the watcher's own lanes. */
+function mapRoles(snapshot: OfficeSnapshot | null, list: readonly RoomConfig[], splitClaude: boolean): Map<string, Roles | undefined> {
+  const views = new Map(boardRooms(list).map((room) => [room.watchKey!, deskRoles(snapshot?.desks[room.watchKey!])]));
+  if (splitClaude) splitClaudeVariants(views);
+  return views;
+}
+
 /**
  * Places lanes in slots. Without `slotMap` the slots follow the given order. With it, a drawn lane keeps its slot, a lane
  * no longer drawn frees it, a newcomer takes the lowest free one, and the result is in slot order.
@@ -150,25 +210,30 @@ function placeLanes(shown: AgentSpec[], slotMap?: SlotMap): AgentSpec[] {
  * MAX_EXTRA_LANES dynamic lanes running or active within RECENT_MS on any listed project) and the lanes left over.
  * Running lanes are drawn first; among equals a lane that already holds a slot stays.
  */
-function roster(snapshot: OfficeSnapshot | null, now: number, list: readonly RoomConfig[], slotMap?: SlotMap): { specs: AgentSpec[]; overflow: AgentSpec[]; running: Set<string> } {
-  const desks = boardRooms(list).map((room) => snapshot?.desks[room.watchKey!]).filter((desk): desk is Desk => Boolean(desk));
+function roster(views: ReadonlyMap<string, Roles | undefined>, now: number, slotMap?: SlotMap): { specs: AgentSpec[]; overflow: AgentSpec[]; running: Set<string> } {
+  const desks = [...views.values()].filter((roles): roles is Roles => Boolean(roles));
   /** Running roles win, then recently active ones; an old idle room never names the agent, and an undated model is the last resort. */
   const newestModel = (role: "claude" | "codex") => {
-    const items = desks.flatMap((desk) => deskRoles(desk)?.[role] ?? []);
+    const items = desks.map((roles) => roles[role]);
     const isActive = (item: (typeof items)[number]) => item.active || (role === "claude" && item.workers > 0);
-    const newest = (list: typeof items) => list.filter((item) => item.model).sort((a, b) => (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0))[0]?.model;
+    const newest = (list: typeof items) => list.filter((item) => item.model || (role === "claude" && item.effort)).sort((a, b) => (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0))[0];
     const active = items.filter(isActive);
     return newest(active) ?? newest(items.filter((item) => !isActive(item) && fresh(item.lastActivityAt, now)))
       ?? (active.length ? undefined : newest(items.filter((item) => item.lastActivityAt === undefined)));
   };
   const claude = newestModel("claude");
-  const codex = newestModel("codex");
-  const core = AGENTS.map((agent): AgentSpec => agent.id === "claude" && claude ? { ...agent, name: "Claude · " + claudeModelName(claude), short: claudeModelShort(claude), model: claude }
+  const codex = newestModel("codex")?.model;
+  const claudeSpec = (agent: AgentSpec): AgentSpec => {
+    const { model, effort } = claude!;
+    const name = "Claude · " + (model ? claudeModelName(model) : "Sonnet") + (effort ? ` (${effortName(effort)})` : "");
+    return { ...agent, name, short: model ? claudeModelShort(model) : "Sonnet", ...(model ? { model } : {}) };
+  };
+  const core = AGENTS.map((agent): AgentSpec => agent.id === "claude" && claude ? claudeSpec(agent)
     : agent.id === "codex" && codex ? { ...agent, name: "Codex · " + codex, model: codex } : { ...agent });
   const extras = new Map<string, AgentSpec>();
   const running = new Set<string>();
   for (const desk of desks) {
-    for (const extra of deskRoles(desk)?.extras ?? []) {
+    for (const extra of desk.extras ?? []) {
       if (extra.active) running.add(extra.id);
       if (extras.has(extra.id) || !(extra.active || fresh(extra.lastActivityAt, now))) continue;
       extras.set(extra.id, { id: extra.id, name: extra.name, short: extra.short, role: extra.role, ...(extra.model ? { model: extra.model } : {}) });
@@ -181,7 +246,7 @@ function roster(snapshot: OfficeSnapshot | null, now: number, list: readonly Roo
 
 /** The agent column only; see roster(). */
 export function flowAgents(snapshot: OfficeSnapshot | null, now: number, list: readonly RoomConfig[] = roomsFor(snapshot), slotMap?: SlotMap): AgentSpec[] {
-  return roster(snapshot, now, list, slotMap).specs;
+  return roster(mapRoles(snapshot, list, true), now, slotMap).specs;
 }
 
 function overflowOf(lanes: readonly AgentSpec[], running: ReadonlySet<string>, live: boolean): FlowOverflow | undefined {
@@ -192,8 +257,7 @@ function overflowOf(lanes: readonly AgentSpec[], running: ReadonlySet<string>, l
 }
 
 /** Each agent's state on one project. Without a role summary (older watcher) only Claude is known, from the desk itself. */
-function deskStates(desk: Desk, agents: readonly AgentSpec[], now: number): Record<AgentId, LinkState> {
-  const roles = deskRoles(desk);
+function deskStates(desk: Desk, roles: Roles | undefined, agents: readonly AgentSpec[], now: number): Record<AgentId, LinkState> {
   const out: Record<AgentId, LinkState> = {};
   for (const { id } of agents) {
     if (!roles) out[id] = id === "claude" ? byRecency(desk.recent, desk.lastActivityAt, now) : "quiet";
@@ -209,16 +273,15 @@ function deskStates(desk: Desk, agents: readonly AgentSpec[], now: number): Reco
 }
 
 /** Each agent's activity label and run start on one project (validated watcher fields only). */
-function deskRuns(desk: Desk): Record<AgentId, Run> {
-  const roles = deskRoles(desk);
+function deskRuns(roles: Roles | undefined): Record<AgentId, Run> {
   if (!roles) return {};
   const dispatch = roles.neon.dispatch;
   const out: Record<AgentId, Run> = {
-    neon: { label: roles.neon.focus, startedAt: roles.neon.startedAt ?? (dispatch?.live ? dispatch.launchedAt : undefined) },
-    claude: { label: roles.claude.activity, startedAt: roles.claude.startedAt },
+    neon: { label: roles.neon.focus, startedAt: roles.neon.startedAt ?? (dispatch?.live ? dispatch.launchedAt : undefined), workers: roles.neon.workers },
+    claude: { label: roles.claude.activity, startedAt: roles.claude.startedAt, workers: roles.claude.workers },
     codex: { label: roles.codex.activity, startedAt: roles.codex.startedAt },
   };
-  for (const extra of roles.extras ?? []) out[extra.id] = { label: extra.activity, startedAt: extra.startedAt };
+  for (const extra of roles.extras ?? []) out[extra.id] = { label: extra.activity, startedAt: extra.startedAt, workers: extra.workers };
   return out;
 }
 
@@ -290,12 +353,14 @@ export function flowStages(map: Pick<FlowMap, "isDemo" | "connection" | "agents"
         : { id: "coord", index: "02", label: "Coordinator", value: "Ready", state: "idle" };
 
   const workers = map.agents.filter((agent) => agent.id !== "neon");
-  const runningWorkers = live ? workers.filter((agent) => agent.tone === "running").length + (map.overflowLanes?.running ?? 0) : 0;
+  const runningAgents = workers.filter((agent) => agent.tone === "running");
+  const runningWorkers = live ? runningAgents.length + (map.overflowLanes?.running ?? 0) : 0;
+  const runs = live ? runningAgents.reduce((sum, agent) => sum + (agent.workers ?? 1), 0) + (map.overflowLanes?.workers ?? map.overflowLanes?.running ?? 0) : 0;
   const unverifiedAny = Boolean(map.unverified) || map.agents.some((agent) => agent.tone === "unknown") || map.projects.some((project) => project.tone === "unknown");
   const exec: FlowStage = !live
     ? { id: "exec", index: "03", label: "Parallel Execution", value: "Unverified", state: "unknown" }
     : runningWorkers > 0
-      ? { id: "exec", index: "03", label: "Parallel Execution", value: `${runningWorkers} ${plural(runningWorkers, "lane")} running`, state: "active" }
+      ? { id: "exec", index: "03", label: "Parallel Execution", value: runs > runningWorkers ? `${runningWorkers} ${plural(runningWorkers, "lane")} · ${runs} running` : `${runningWorkers} ${plural(runningWorkers, "lane")} running`, state: "active" }
       : unverifiedAny
         ? { id: "exec", index: "03", label: "Parallel Execution", value: "Unverified", state: "unknown" }
         : { id: "exec", index: "03", label: "Parallel Execution", value: "Quiet", state: "idle" };
@@ -337,7 +402,10 @@ function assemble(isDemo: boolean, connection: Connection, summary: string, spec
     const best = strongest(own.map((link) => link.state));
     // An unreadable source (a partial Neon, or any unverified lane of this agent) or missing snapshot cannot confirm quiet.
     const tone: FlowTone = !meta.live ? "unknown" : unverified.has(id) && best === "quiet" ? "unknown" : best;
-    return { ...spec, tone, count, statusText: agentStatus(tone, count), ...(tone === "running" ? agentFocus(id, links) : {}) };
+    // Counted only once some project has parallel runs: one run on each of several projects stays a project count.
+    const mine = links.filter((link) => link.from === id && link.state === "running" && isProjectLink(link));
+    const workers = mine.some((link) => link.workers) ? mine.reduce((sum, link) => sum + (link.workers ?? 1), 0) : undefined;
+    return { ...spec, tone, count, statusText: agentStatus(tone, count), ...parallel(workers), ...(tone === "running" ? agentFocus(id, links) : {}) };
   });
   const base = {
     isDemo, connection, summary, agents, projects, links,
@@ -389,11 +457,13 @@ function demoMap(connection: Connection, list: readonly RoomConfig[]): FlowMap {
 }
 
 /** `list` defaults to the six rooms plus the snapshot's discovered projects; the preview always uses the fixed rooms. */
-export function flowMapModel(connection: Connection, snapshot: OfficeSnapshot | null, now: number, { demo = false, slotMap }: { demo?: boolean; slotMap?: SlotMap } = {}, list?: readonly RoomConfig[]): FlowMap {
+export function flowMapModel(connection: Connection, snapshot: OfficeSnapshot | null, now: number, { demo = false, slotMap, splitClaude = true }: { demo?: boolean; slotMap?: SlotMap; splitClaude?: boolean } = {}, list?: readonly RoomConfig[]): FlowMap {
   if (demo) return demoMap(connection, list ?? rooms);
   const roomList = list ?? roomsFor(snapshot);
   const live = connection === "connected" && snapshot !== null;
-  const { specs, overflow, running: runningLanes } = roster(snapshot, now, roomList, slotMap);
+  const views = mapRoles(snapshot, roomList, splitClaude);
+  const { specs, overflow, running: runningLanes } = roster(views, now, slotMap);
+  const overflowRuns = new Map<AgentId, { total: number; parallel: boolean }>();
   const overflowIds = new Set(overflow.map((lane) => lane.id));
   const ids = new Set(specs.map((agent) => agent.id));
   const dispatches = new Map<AgentId, LinkState[]>();
@@ -407,13 +477,13 @@ export function flowMapModel(connection: Connection, snapshot: OfficeSnapshot | 
     const desk = snapshot?.desks[room.watchKey!];
     const gateCount = desk?.sharedBrain?.gates?.length ?? 0;
     // Last observed states; a stale read keeps only "it was active", never "it is running".
-    const seen = desk ? deskStates(desk, specs, now) : {};
+    const roles = views.get(room.watchKey!);
+    const seen = desk ? deskStates(desk, roles, specs, now) : {};
     const states = specs.map((agent) => (!live && seen[agent.id] === "running" ? "recent" : seen[agent.id] ?? "quiet"));
-    const runs = desk ? deskRuns(desk) : {};
+    const runs = deskRuns(roles);
     // Only a running link carries a label and timer, so stale data never shows a live claim.
     specs.forEach((agent, i) => links.push({ id: projectLinkId(agent.id, room.id), from: agent.id, to: room.id, state: states[i],
-      ...(states[i] === "running" ? annotate(runs[agent.id], now) : {}) }));
-    const roles = deskRoles(desk);
+      ...(states[i] === "running" ? { ...annotate(runs[agent.id], now), ...parallel(runs[agent.id]?.workers) } : {}) }));
     const dispatch = roles?.neon.dispatch;
     if (dispatch && dispatch.target !== "neon" && ids.has(dispatch.target)) {
       dispatches.set(dispatch.target, [...(dispatches.get(dispatch.target) ?? []), dispatch.live && live ? "running" : "recent"]);
@@ -431,6 +501,8 @@ export function flowMapModel(connection: Connection, snapshot: OfficeSnapshot | 
     const undrawn = undrawnActive.length;
     let projectOverflowWatchdog = false;
     for (const extra of undrawnActive) {
+      const known = overflowRuns.get(extra.id);
+      overflowRuns.set(extra.id, { total: (known?.total ?? 0) + (extra.workers ?? 1), parallel: Boolean(known?.parallel || extra.workers) });
       if (extra.startedAt !== undefined && Math.max(0, now - extra.startedAt) >= WATCHDOG_MS) {
         overflowWatchdogs++;
         projectOverflowWatchdog = true;
@@ -452,7 +524,9 @@ export function flowMapModel(connection: Connection, snapshot: OfficeSnapshot | 
     : connection === "unavailable" ? "Data unavailable"
     : !live ? "Waiting for data"
     : running ? `${running} ${plural(running, "project")} with running flows` : "No running flows";
-  const hidden = overflowOf(overflow, runningLanes, live);
+  const lanesOff = overflowOf(overflow, runningLanes, live);
+  const offRuns = [...overflowRuns.values()].reduce((sum, lane) => sum + (lane.parallel ? lane.total : 1), 0);
+  const hidden = lanesOff && offRuns > lanesOff.running ? { ...lanesOff, workers: offRuns } : lanesOff;
   const waitingData = connection === "connected" && snapshot === null;
   const hasUnverified = live && (partialProjects.length > 0 || unverified.size > 0);
   return assemble(false, connection, summary, specs, projects, [...hubs, ...links], unverified, {

@@ -4,15 +4,16 @@ import { mkdirSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setImmediate } from "node:timers/promises";
-import { EXEC_LIVE_MS, SESSION_RECENT_MS } from "../codex-activity.mjs";
+import { cleanModel, EXEC_LIVE_MS, modelLane, SESSION_RECENT_MS } from "../codex-activity.mjs";
 import { createCursorActivity } from "../cursor-activity.mjs";
-import { createProcessSensor } from "../process-sensor.mjs";
+import { classifyProcesses, createProcessSensor } from "../process-sensor.mjs";
 import { watchProjects } from "../session-watch.mjs";
 import { boardView } from "../src/board-model.ts";
+import { createEventFeed } from "../src/event-feed.ts";
 import { flowMapModel, WATCHDOG_MS } from "../src/flow-map-model.ts";
 import { deskRoles, officeSnapshot, unverifiedLanes } from "../src/office-snapshot.ts";
 import { activeRoles, roomState } from "../src/studio-live.ts";
-import { coreHealthy, iso, multiProjectWorktrees, multiProvider, parallelLanes, SENTINELS, shortRun, stalePartial, unicodeLanes } from "./fixtures/synthetic-watch-fixtures.mjs";
+import { coreHealthy, iso, multiEffortWorkers, multiProjectWorktrees, multiProvider, parallelLanes, SENTINELS, shortRun, stalePartial, unicodeLanes } from "./fixtures/synthetic-watch-fixtures.mjs";
 
 const ids = (lanes) => lanes.map((lane) => lane.id);
 const statuses = (lanes) => lanes.map((lane) => lane.status);
@@ -31,6 +32,226 @@ const noLeak = (value) => {
   const json = JSON.stringify(value);
   for (const sentinel of SENTINELS) assert.ok(!json.includes(JSON.stringify(sentinel).slice(1, -1)), "private fixture text leaked");
 };
+
+test("lanes: four-project multi-effort and parallel worker matrix flows from sources to desktop roles", (t) => {
+  const w = fixture(t, multiEffortWorkers);
+  const process = (ProcessId, name, args, age) => ({
+    ProcessId, ParentProcessId: 0, Name: name + ".exe", ExecutablePath: `G:\\Synthetic\\bin\\${name}.exe`,
+    CommandLine: `${name} ${args}`, CreationDate: iso(w.now - age),
+  });
+  const cli = [
+    process(1, "claude", ' -p --add-dir "G:\\Synthetic\\alpha" --model sonnet --effort=HIGH fixture', 350),
+    process(2, "codex", 'exec -C "G:\\Synthetic\\alpha" -m gpt-6.2-sol -c model_reasoning_effort=HIGH fixture', 810),
+    process(3, "cursor-agent", '-p --workspace "G:\\Synthetic\\alpha" fixture', 2500),
+    process(4, "cursor-agent", '-p --workspace "G:\\Synthetic\\alpha" fixture', 4500),
+    process(5, "deepseek", '--cd "G:\\Synthetic\\alpha" fixture', 250),
+    process(6, "deepseek", '--cd "G:\\Synthetic\\alpha" fixture', 230),
+    process(7, "deepseek", '--cd "G:\\Synthetic\\alpha" fixture', 7000),
+    process(8, "claude", '-p --add-dir "G:\\Synthetic\\delta" --model sonnet --effort invalid-effort fixture', 7000),
+  ];
+  let sampled = cli;
+  const processSensor = {
+    read: ({ roots, agents, now }) => ({ available: true, stale: false, checkedAt: now,
+      byProject: classifyProcesses(sampled, { roots, agents, isDirectory: () => true }), seenExit: new Map() }),
+    canConfirm: (group) => group !== "codex",
+  };
+  const cursor = () => ({ projects: { alpha: { active: true, startedAt: iso(w.now - 2400), lastActivity: iso(w.now - 100) } } });
+  const wire = w.poll(w.now, { processSensor, cursor });
+  const counts = ({ lanes }) => Object.fromEntries(lanes.filter((lane) => lane.active).map((lane) => [lane.id, lane.workers || 1]));
+  assert.deepEqual(counts(wire.projects.alpha), {
+    neon: 2, claude: 2, cursor: 2, deepseek: 3, "model-claude-opus-medium": 1, "model-claude-sonnet-high": 2,
+    "model-gemini-4-hydrogen-high": 5, "model-gpt-6-2-sol-high": 3, "model-gpt-6-2-sol-medium": 1,
+    "model-gpt-6-luna-high": 1, "model-gpt-6-luna-max": 1, "model-gpt-6-2-astra": 1,
+  });
+  assert.deepEqual(counts(wire.projects.beta), { claude: 1, "model-gemini-4-hydrogen-high": 1, "model-gpt-6-2-sol-medium": 1 });
+  assert.deepEqual(counts(wire.projects.gamma), { claude: 1, "model-gpt-6-luna-max": 1 });
+  assert.deepEqual(counts(wire.projects.delta), { claude: 1, "model-claude-sonnet-high": 1, "model-gpt-6-2-astra-medium": 2 });
+  const snapshot = w.snapshot(wire);
+  for (const [projectId, project] of Object.entries(wire.projects)) {
+    const desk = snapshot.desks[projectId];
+    const roles = deskRoles(desk);
+    assert.deepEqual(counts(desk), counts(project));
+    assert.equal(roles.claude.effort, project.roles.claude.effort);
+    assert.equal(roles.claude.workers, project.roles.claude.workers);
+    for (const extra of project.roles.extras ?? []) {
+      for (const role of [desk.roles.extras.find(({ id }) => id === extra.id), roles.extras.find(({ id }) => id === extra.id)]) {
+        assert.equal(role.workers, extra.workers, extra.id);
+        assert.equal(role.effort, extra.effort, extra.id);
+      }
+    }
+  }
+  const alpha = wire.projects.alpha;
+  const lane = (id) => alpha.lanes.find((item) => item.id === id);
+  assert.equal(lane("claude").name, "Claude · Opus (Low)");
+  assert.equal(lane("claude").effort, "low");
+  assert.equal(lane("model-claude-sonnet-high").provider, "claude");
+  assert.equal(lane("model-claude-sonnet-high").kind, "model");
+  assert.equal(lane("model-claude-opus-medium").effort, "medium");
+  assert.equal(lane("model-gemini-4-hydrogen-high").effort, "high");
+  assert.equal(alpha.roles.extras.find(({ id }) => id === "model-gemini-4-hydrogen-high").effort, "high");
+  assert.equal(lane("model-gpt-6-2-sol-high").name, "Sol 6.2 (High)");
+  assert.equal(lane("model-gpt-6-luna-high").name, "Luna 6 (High)");
+  assert.equal(lane("model-gpt-6-luna-max").name, "Luna 6 (Max)");
+  assert.equal(lane("model-gpt-6-2-astra").effort, undefined);
+  assert.equal(lane("neon").dispatch.target, "model-gpt-6-2-sol-high");
+
+  sampled = cli.filter(({ ProcessId }) => ProcessId !== 7);
+  const scaled = w.poll(w.now + 1, { processSensor, cursor }).projects.alpha.lanes.find(({ id }) => id === "deepseek");
+  assert.equal(scaled.workers, 2);
+  assert.equal(scaled.startedAt, lane("deepseek").startedAt, "scaling down keeps the active lane's start");
+  const launchOnly = w.poll(w.now + 2).projects.alpha.lanes.find(({ id }) => id === "deepseek");
+  assert.equal(launchOnly.workers, 2, "two active registry launches count even without process telemetry");
+  noLeak(wire);
+});
+
+test("lanes: one Codex process and rollout use the rollout effort beyond the spawn grace", (t) => {
+  const w = fixture(t, coreHealthy);
+  const pid = 20, at = w.now - 5000;
+  const cwd = w.options.roots.get("beta");
+  w.codex(cwd, at, { model: "gpt-6.2-sol", effort: "medium" });
+  const proc = { pid, mode: "exec", target: "codex", model: "gpt-6.2-sol", effort: "high", startedAtMs: at - 100 };
+  const processSensor = {
+    read: ({ now }) => ({ available: true, stale: false, checkedAt: now,
+      byProject: new Map([["beta", { codex: [proc] }]]), seenExit: new Map() }),
+    canConfirm: () => true,
+  };
+  for (const now of [at + 1000, w.now]) {
+    const project = w.poll(now, { processSensor }).projects.beta;
+    const lanes = project.lanes.filter(({ active, provider }) => active && provider === "codex");
+    assert.equal(lanes.length, 1);
+    assert.equal(lanes[0].id, "model-gpt-6-2-sol-medium");
+    assert.equal(lanes[0].effort, "medium");
+    assert.equal(lanes[0].startedAt, iso(at));
+    assert.equal(lanes[0].workers, undefined);
+    assert.deepEqual(ids(project.roles.extras), [lanes[0].id]);
+  }
+});
+
+test("lanes: credential-shaped model metadata never reaches watcher JSON", (t) => {
+  const badModels = ["npm_secret123", "gpt-6-npm_secret123", "gpt-6.github_pat_fixture",
+    "gpt-glpat-fixture", "gpt-sk_fixture", "gpt-pk-fixture", "gpt-rk_fixture", "gpt-ghp_fixture",
+    "gpt-xoxb-fixture", "gpt-akia_fixture", "AKIA000000000000", "gpt.ASIA123456789012",
+    "gpt_AIDA123456789012", "gpt-AROA123456789012-ver", "gpt-a1234567-0000-4000-8000-111111111111",
+    "abcdef0123456789abcdef0123456789ab"];
+  for (const model of badModels) {
+    assert.equal(cleanModel(model), null);
+    assert.equal(modelLane(model), null);
+  }
+  assert.equal(cleanModel("gpt-6.2-sol"), "gpt-6.2-sol");
+  const w = fixture(t, coreHealthy);
+  const cwd = w.options.roots.get("beta");
+  w.codex(cwd, w.now - 1000, { model: "npm_secret123", effort: "high" });
+  w.claude(cwd, w.now - 1000, { model: "claude-sonnet-npm_secret123" });
+  const wire = w.poll();
+  assert.deepEqual(ids(wire.projects.beta.lanes), core);
+  assert.equal(wire.projects.beta.roles.extras, undefined);
+  assert.doesNotMatch(JSON.stringify(wire), /npm[-_]secret123/i);
+});
+
+test("lanes: a newer Opus run leaves Sonnet anchored and only Opus finishes", (t) => {
+  const w = fixture(t, coreHealthy);
+  const cwd = w.options.roots.get("beta");
+  const sonnetAt = w.now - 3000;
+  const opusAt = w.now + 10;
+  const end = opusAt + 30;
+  const opus = "claude-opus-4-6";
+  w.claude(cwd, sonnetAt, { effort: "high" });
+  const feed = createEventFeed([{ id: "beta", name: "Fixture", watchKey: "beta" }]);
+  let previous;
+  const observe = (now) => {
+    const wire = w.poll(now, { since: previous?.cursor, epoch: previous?.epoch });
+    previous = wire.activity;
+    feed.observe("connected", w.snapshot(wire));
+    const project = wire.projects.beta;
+    const lane = project.lanes.find(({ id }) => id === "claude");
+    assert.equal(lane.name, "Claude · Sonnet (High)");
+    assert.equal(lane.startedAt, iso(sonnetAt));
+    assert.equal(lane.status, "running");
+    assert.equal(project.roles.claude.effort, "high");
+    return project.lanes.find(({ id }) => id === "model-claude-opus-low");
+  };
+  assert.equal(observe(w.now), undefined);
+  const transcript = w.claude(cwd, opusAt, { model: opus, effort: "low", history: 1 });
+  assert.equal(observe(opusAt).status, "running");
+  assert.ok(!feed.events().some(({ text }) => text.includes("just finished")));
+  fs.appendFileSync(transcript, JSON.stringify({ timestamp: iso(end), type: "assistant", effort: "low",
+    message: { model: opus, stop_reason: "end_turn", content: [] } }) + "\n");
+  utimesSync(transcript, new Date(end), new Date(end));
+  assert.equal(observe(end).status, "recent");
+  assert.deepEqual(previous.events.filter(({ type }) => type === "run_completed").map(({ lane }) => lane), ["model-claude-opus-low"]);
+  assert.deepEqual(feed.events().filter(({ text }) => text.includes("just finished")).map(({ text }) => text), ["Opus · Fixture · just finished"]);
+});
+
+test("lanes: Cursor counts distinct active transcripts and matches each headless process once", (t) => {
+  const w = fixture(t, coreHealthy);
+  const root = join(w.dir, "cursor");
+  const cwd = w.options.roots.get("beta");
+  const transcriptDir = join(root, "projects", "G--Synthetic-Idle", "agent-transcripts");
+  mkdirSync(transcriptDir, { recursive: true });
+  const write = (index, at, closed = false) => {
+    const file = join(transcriptDir, `transcript-${index}.jsonl`);
+    const rows = [{ timestamp: iso(at), type: "turn_start", cwd },
+      { timestamp: iso(w.now), type: closed ? "turn_complete" : "tool_call", name: "Edit" }];
+    writeFileSync(file, rows.map((row) => JSON.stringify(row)).join("\n") + "\n");
+    utimesSync(file, new Date(w.now), new Date(w.now));
+  };
+  const at = [w.now - 7000, w.now - 3000];
+  write(1, at[0]);
+  write(2, at[1]);
+  write(3, w.now - 1000, true);
+  const cursor = createCursorActivity({ root, cursorAppData: null });
+  t.after(cursor.close);
+  const observed = cursor({ roots: w.options.roots, now: w.now });
+  assert.equal(observed.projects.beta.workers, 2);
+  assert.doesNotMatch(JSON.stringify(observed), /activeTranscripts|transcript-/);
+  const procs = at.map((start, index) => ({ pid: 40 + index, target: "cursor", mode: "headless", startedAtMs: start - 100 }));
+  let cursorProcs = procs;
+  const processSensor = {
+    read: ({ now }) => ({ available: true, stale: false, checkedAt: now,
+      byProject: new Map([["beta", { cursor: cursorProcs }]]), seenExit: new Map() }),
+    canConfirm: () => true,
+  };
+  const verify = (project, workers) => {
+    const lane = project.lanes.find(({ id }) => id === "cursor");
+    assert.equal(lane.workers, workers);
+    assert.deepEqual(project.roles.extras, [lane]);
+  };
+  verify(w.poll(w.now, { cursor }).projects.beta, 2);
+  verify(w.poll(w.now, { cursor, processSensor }).projects.beta, 2);
+  cursorProcs = [...procs, { ...procs[0], pid: 50, startedAtMs: w.now - 10_000 }];
+  verify(w.poll(w.now, { cursor, processSensor }).projects.beta, 3);
+  write(2, at[1], true);
+  cursor.invalidate();
+  assert.equal(cursor({ roots: w.options.roots, now: w.now }).projects.beta.workers, undefined);
+  verify(w.poll(w.now, { cursor }).projects.beta, undefined);
+});
+
+test("lanes: effort values and future Cursor model metadata are validated independently", (t) => {
+  for (const [tier, label] of [["xlow", "XLow"], ["low", "Low"], ["medium", "Medium"], ["high", "High"], ["xhigh", "XHigh"], ["max", "Max"]]) {
+    const lane = modelLane("gpt-6.2-sol", tier.toUpperCase());
+    assert.equal(lane.id, `model-gpt-6-2-sol-${tier}`);
+    assert.equal(lane.name, `Sol 6.2 (${label})`);
+    assert.equal(lane.effort, tier);
+  }
+  const long = modelLane("gpt-12345.678910.111213.141516-custom", "medium");
+  assert.match(long.id, /^[a-z0-9][a-z0-9-]{1,39}$/);
+  assert.match(long.id, /[^-]-medium$/);
+  assert.ok(long.name.length <= 48 && long.short.length <= 16);
+  assert.deepEqual(modelLane("gpt-6.2-sol", SENTINELS[1]), modelLane("gpt-6.2-sol"));
+
+  const w = fixture(t, coreHealthy);
+  const wire = w.poll();
+  const base = { kind: "model", provider: "cursor", name: "Cursor model", short: "Cursor", role: "Dynamic model", status: "running", active: true };
+  wire.projects.relay.lanes.push({ ...base, id: "model-cursor-fixture", workers: 999, effort: "XLOW" },
+    { ...base, id: "model-cursor-invalid", workers: 1000, effort: SENTINELS[1] });
+  const desk = w.snapshot(wire).desks.relay;
+  assert.equal(desk.lanes.at(-2).provider, "cursor");
+  assert.equal(desk.lanes.at(-2).workers, 999);
+  assert.equal(desk.lanes.at(-2).effort, "xlow");
+  assert.equal(desk.lanes.at(-1).workers, undefined);
+  assert.equal(desk.lanes.at(-1).effort, undefined);
+  assert.equal(deskRoles(desk).extras.find(({ id }) => id === "model-cursor-fixture").workers, 999);
+});
 
 test("lanes: live IDE presence stays quiet, while transcript and CLI runs reach lanes and legacy extras", async (t) => {
   const w = fixture(t, coreHealthy);
@@ -250,11 +471,11 @@ test("lanes: a dynamic Codex model and a registry CLI retain independent identit
   noLeak(wire);
 });
 
-test("lanes: running first, parallel slot order, then id order with eight extra lanes", (t) => {
+test("lanes: running first, parallel slot order, then id order with twelve extra lanes", (t) => {
   const w = fixture(t, parallelLanes);
   const wire = w.poll();
   const { lanes, roles } = wire.projects.relay;
-  const ordered = ["codex-slot-2", "codex-slot-3", "alpha", "beta", "delta", "epsilon", "gamma", "theta"];
+  const ordered = ["codex-slot-2", "codex-slot-3", "alpha", "beta", "delta", "epsilon", "gamma", "theta", "zeta", "zeta-a", "zeta-b", "zeta-c"];
   assert.deepEqual(ids(lanes), [...core, ...ordered]);
   assert.equal(lanes[3].startedAt, iso(w.now - 4000));
   assert.equal(lanes[4].startedAt, iso(w.now - 3000));
@@ -262,7 +483,7 @@ test("lanes: running first, parallel slot order, then id order with eight extra 
   assert.deepEqual(ids(roles.extras), ordered);
   assert.deepEqual(ids(w.snapshot(wire).desks.relay.lanes), [...core, ...ordered]);
   const later = w.poll(w.now + EXEC_LIVE_MS + 1000).projects.relay.lanes.slice(3);
-  assert.deepEqual(ids(later), ["alpha", "beta", "delta", "epsilon", "gamma", "model-gpt-6-2-astra", "theta", "zeta"]);
+  assert.deepEqual(ids(later), ["alpha", "beta", "delta", "epsilon", "gamma", "model-gpt-6-2-astra", "theta", "zeta", "zeta-a", "zeta-b", "zeta-c", "zeta-d"]);
   assert.ok(later.every((lane) => lane.status === "recent"));
   const withCursor = w.poll(w.now, { cursor: () => ({ projects: { relay: { active: true, lastActivity: iso(w.now), startedAt: iso(w.now) } } }) }).projects.relay;
   const sorted = [...ordered.slice(0, 4), "cursor", ...ordered.slice(4, -1)];
@@ -427,11 +648,13 @@ test("lanes: antigravity dynamic model lanes pass snapshot, flow map and strict 
     status: "running",
     active: true,
     model: "gemini-4-hydrogen-xhigh",
+    effort: "xhigh",
     activity: "Working",
     startedAt: iso(now - 4000),
     lastActivity: iso(now - 4000),
   });
-  assert.deepEqual(Object.keys(wire.projects.relay.roles.extras[0]).sort(), ["active", "activity", "id", "lastActivity", "model", "name", "role", "short", "startedAt"]);
+  assert.deepEqual(Object.keys(wire.projects.relay.roles.extras[0]).sort(), ["active", "activity", "effort", "id", "lastActivity", "model", "name", "role", "short", "startedAt"]);
+  assert.equal(wire.projects.relay.roles.extras[0].effort, "xhigh");
 
   const snapshot = w.snapshot(wire);
   assert.equal(snapshot.desks.relay.lanes.find(({ id }) => id === "model-gemini-4-hydrogen-xhigh")?.provider, "antigravity");

@@ -25,7 +25,8 @@ type Held = { links: Set<string>; workers: Set<string>; delegations: Set<string>
 const SETTLED: Record<string, string> = { completed: "dispatch completed", failed: "dispatch failed", killed: "dispatch stopped" };
 
 function seen(snapshot: OfficeSnapshot, list: readonly RoomConfig[]): { next: Seen; held: Held; map: FlowMap } {
-  const map = flowMapModel("connected", snapshot, snapshot.at, {}, list);
+  // The feed tracks the watcher's own lanes: a Claude run that only moved lanes on the map is not a start or finish.
+  const map = flowMapModel("connected", snapshot, snapshot.at, { splitClaude: false }, list);
   const agents = new Map(map.agents.map((agent) => [agent.id, agent]));
   const names = new Map(map.projects.map((project) => [project.id, project.name]));
   // Agent → project links only; the Neon → agent hubs are reported through their dispatch.

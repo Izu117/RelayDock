@@ -298,6 +298,7 @@
 .flow-node[data-slot] .flow-node-halo { stroke:var(--lane-hi); }
 .flow-node[data-tone="running"] .flow-node-halo { opacity:.45; }
 .flow-node-name { fill:var(--ink); font-size:16px; font-weight:650; }
+.flow-node-name[data-long] { font-size:14px; font-variant-numeric:tabular-nums; }
 .flow-node-role { fill:var(--quiet); font-size:11.5px; font-weight:650; letter-spacing:.08em; text-transform:uppercase; }
 .flow-node-status { fill:var(--quiet); font-size:13px; font-variant-numeric:tabular-nums; }
 .flow-node-focus { fill:var(--ink); font-size:12.5px; font-weight:600; font-variant-numeric:tabular-nums; }
@@ -360,7 +361,7 @@
 .flow-chip[data-agent="claude"] { border-left-color:var(--claude); }
 .flow-chip[data-agent="codex"] { border-left-color:var(--codex); }
 .flow-chip[data-slot] { border-left-color:var(--lane); }
-.flow-chip-role, .flow-chip-status { color:var(--quiet); font-size:12.5px; }
+.flow-chip-role, .flow-chip-status { color:var(--quiet); font-size:12.5px; font-variant-numeric:tabular-nums; }
 .flow-chip[data-tone="running"] .flow-chip-status { color:var(--claude-ink); font-weight:600; }
 .flow-chip-focus { font-size:12.5px; overflow-wrap:anywhere; }
 .flow-chip-focus[hidden] { display:none; }

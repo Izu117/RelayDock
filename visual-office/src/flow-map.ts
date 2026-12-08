@@ -66,6 +66,13 @@ const MAX_IDE_BESIDE_DOTS = 18;
 // Agent header: the role is capped beside its icon so it never reaches the running-count pill on the right.
 const MAX_ROLE = 16;
 const COUNT = { w: 24, h: 18, right: 10, top: 13 };
+/** Per-character width and side padding of a "×N" header pill, which widens for 2–3 digit counts. */
+const COUNT_CHAR = 8;
+const COUNT_PAD = 12;
+// A name carrying an effort suffix may run longer (set smaller by flow-map.css), so the effort is never cut off.
+const EFFORT_SUFFIX = / \((?:XLow|Low|Medium|High|XHigh|Max)\)$/;
+const MAX_NAME = 22;
+const MAX_EFFORT_NAME = 30;
 const AGENT_GLYPH: Record<string, (x: number, y: number) => string> = {
   neon: (x, y) => `M${x + 6},${y} L${x + 7.7},${y + 4.3} L${x + 12},${y + 6} L${x + 7.7},${y + 7.7} L${x + 6},${y + 12} L${x + 4.3},${y + 7.7} L${x},${y + 6} L${x + 4.3},${y + 4.3} Z`,
   claude: (x, y) => `M${x + 6},${y + 0.5} L${x + 11.5},${y + 6} L${x + 6},${y + 11.5} L${x + 0.5},${y + 6} Z M${x + 6},${y + 3.4} L${x + 3.4},${y + 6} L${x + 6},${y + 8.6} L${x + 8.6},${y + 6} Z`,
@@ -684,7 +691,8 @@ export function createFlowMap(onSelectProject: (id: string) => void, doc: Docume
       setLinkFlag(view, "data-watchdog", link.watchdog === true);
       const retGroup = returnViews.get(link.id);
       if (retGroup) setHidden(retGroup, !(current && link.state === "running" && link.watchdog === true));
-      const text = view.align !== "none" && link.state === "running" && link.label ? timedCap(link.label, link.elapsedMs, MAX_PILL) : "";
+      const times = link.workers ? `×${link.workers} · ` : "";
+      const text = view.align !== "none" && link.state === "running" && link.label ? times + timedCap(link.label, link.elapsedMs, MAX_PILL - times.length) : "";
       setText(view.labelText, text);
       setHidden(view.label, !text);
       setAttr(view.label, "data-watchdog", String(Boolean(text && link.watchdog)));
@@ -702,20 +710,32 @@ export function createFlowMap(onSelectProject: (id: string) => void, doc: Docume
       const watchdog = String(Boolean(focus && agent.watchdog));
       setAttr(view.group, "data-tone", agent.tone);
       setAttr(view.group, "data-watchdog", watchdog);
-      const described = [`${agent.name}, ${agent.role}: ${agent.statusText}`, focus].filter(Boolean).join(". ");
+      const times = agent.workers ? `×${agent.workers}` : "";
+      const status = times ? `${agent.statusText} · ${times}` : agent.statusText;
+      const described = [`${agent.name}, ${agent.role}: ${status}`, focus].filter(Boolean).join(". ");
       setAttr(view.group, "aria-label", described);
       setText(view.title, described);
       // A core agent's name follows the observed model; the box size never depends on it.
-      fitText(view.name, cap(agent.name, 22), agentBox(agent.id, agent.slot).w - 36);
+      const box = agentBox(agent.id, agent.slot);
+      const name = cap(agent.name, EFFORT_SUFFIX.test(agent.name) ? MAX_EFFORT_NAME : MAX_NAME);
+      if (name.length > MAX_NAME) setAttr(view.name, "data-long", "true"); else view.name.removeAttribute("data-long");
+      fitText(view.name, name, box.w - 36);
       setText(view.status, agent.statusText);
       setText(view.focus!, focus);
-      setText(view.count!.text, agent.count ? String(agent.count) : "");
-      setHidden(view.count!.badge, !agent.count);
+      // Parallel runs replace the project count in the header pill; the status line still names the projects.
+      const badge = times || (agent.count ? String(agent.count) : "");
+      const width = times ? Math.max(COUNT.w, times.length * COUNT_CHAR + COUNT_PAD) : COUNT.w;
+      const x = box.x + box.w - COUNT.right - width;
+      setAttr(view.count!.badge.children[0], "x", String(x));
+      setAttr(view.count!.badge.children[0], "width", String(width));
+      setAttr(view.count!.text, "x", String(x + width / 2));
+      setText(view.count!.text, badge);
+      setHidden(view.count!.badge, !badge);
       const chip = chips.get(agent.id)!;
       setText(chip.title, agent.name);
       setAttr(chip.item, "data-tone", agent.tone);
       setAttr(chip.item, "data-watchdog", watchdog);
-      setText(chip.status, agent.statusText);
+      setText(chip.status, status);
       setText(chip.focus, focus);
       setHidden(chip.focus, !focus);
     }

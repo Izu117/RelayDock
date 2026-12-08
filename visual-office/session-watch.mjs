@@ -13,7 +13,7 @@ import { antigravityModelLane, createAntigravityActivity, DISPATCH_LABELS, FOCUS
 import { ACTIVITY_LABELS, CodexActivity, MAX_SHORT_RUNS, SESSION_RECENT_MS, SHORT_RUN_MS, cleanModel, isCoreCodexModel, modelLane } from "./codex-activity.mjs";
 import { containedCursorPath, createCursorActivity } from "./cursor-activity.mjs";
 import { createProcessSensor } from "./process-sensor.mjs";
-import { IDE_NAMES, IDE_OPEN_LABEL, PROVIDER_ADAPTERS } from "./provider-adapters.mjs";
+import { cleanEffort, effortName, IDE_NAMES, IDE_OPEN_LABEL, PROVIDER_ADAPTERS } from "./provider-adapters.mjs";
 import { createBrainHygiene, readOnlyGitArgs, readOnlyGitOptions } from "./brain-hygiene.mjs";
 import { createBrainDiscovery, createSharedBrainCache, sharedBrainRootFromEnv, sanitize } from "./shared-brain-reader.mjs";
 import { localWorkspace, safeWorkspace, windowsWorkspace } from "./src/workspace-path.mjs";
@@ -99,7 +99,8 @@ function detectLaunches(command, agents) {
   for (const cmd of simpleCommands(command)) {
     const dispatch = simpleCommandDispatch(cmd);
     if (dispatch?.target === "codex" && !dispatch.unidentifiedModel) target ??= "sol";
-    else if (dispatch?.agent?.model) external ??= { agent: dispatch.target, model: dispatch.agent.model, ...(dispatch.agent.provider ? { provider: dispatch.agent.provider } : {}) };
+    else if (dispatch?.agent?.model) external ??= { agent: dispatch.target, model: dispatch.agent.model,
+      ...(dispatch.agent.provider ? { provider: dispatch.agent.provider } : {}), ...(dispatch.agent.effort ? { effort: dispatch.agent.effort } : {}) };
     else target ??= DELEGATIONS.find(([, pattern]) => pattern.test(cmd))?.[0] ?? null;
     const word = cmd.match(/^"([^"]*)"|^'([^']*)'|^(\S+)/);
     const head = (word?.[1] ?? word?.[2] ?? word?.[3] ?? "").split(/[\\/]/).pop().toLowerCase().replace(/\.(?:exe|cmd|ps1|bat)$/, "");
@@ -335,6 +336,8 @@ export function parseTranscriptTail(text, { fromStart = false, gapMs = DEFAULT_A
   const externals = new Map(); // tool_use id -> { agent, startedAt, endedAt, background }
   let model = null;
   let modelMs = -Infinity;
+  let effort = null;
+  let effortMs = -Infinity;
   const byTask = new Map(); // backgroundTaskId -> delegation, within this one parent transcript
   const notifications = [];
   let lastTimestamp = null;
@@ -356,9 +359,12 @@ export function parseTranscriptTail(text, { fromStart = false, gapMs = DEFAULT_A
     try { record = JSON.parse(line); } catch { continue; }
     if (!record || typeof record !== "object") continue;
     const type = record.type;
+    const ms = parseIsoTimestamp(record.timestamp);
+    const seenEffort = cleanEffort(record.effort);
+    const effortAt = Number.isFinite(ms) ? ms : 0;
+    if (seenEffort && effortAt >= effortMs) { effort = seenEffort; effortMs = effortAt; }
     if (type !== "assistant" && type !== "user") continue;
 
-    const ms = parseIsoTimestamp(record.timestamp);
     const stamp = Number.isFinite(ms) ? new Date(ms).toISOString() : null;
     if (stamp !== null) {
       if (ms > lastTimestampMs) {
@@ -377,20 +383,20 @@ export function parseTranscriptTail(text, { fromStart = false, gapMs = DEFAULT_A
 
     const parts = Array.isArray(record.message?.content) ? record.message.content : [];
     if (type === "assistant") {
+      const seenModel = cleanModel(record.message?.model);
+      if (seenModel && (Number.isFinite(ms) ? ms : 0) >= modelMs) { model = seenModel; modelMs = Number.isFinite(ms) ? ms : 0; }
       const stop = record.message?.stop_reason;
       if (stop === "end_turn") {
         markTurn(false, ms);
         if (!record.isSidechain && ms >= promptMs && promptMs > 0) {
           if (ms - promptMs < SHORT_RUN_MS) {
-            shortRuns.push({ startedMs: promptMs, endedMs: ms });
+            shortRuns.push({ startedMs: promptMs, endedMs: ms, model, effort });
             if (shortRuns.length > MAX_SHORT_RUNS) shortRuns.shift();
           }
           promptMs = 0;
         }
       }
       else if (parts.some((part) => part?.type === "tool_use") || stop === "tool_use") markTurn(true, ms);
-      const seenModel = cleanModel(record.message?.model);
-      if (seenModel && (Number.isFinite(ms) ? ms : 0) >= modelMs) { model = seenModel; modelMs = Number.isFinite(ms) ? ms : 0; }
       for (const part of parts) {
         if (!part || part.type !== "tool_use") continue;
         if (typeof part.name === "string") lastTool = part.name;
@@ -463,6 +469,7 @@ export function parseTranscriptTail(text, { fromStart = false, gapMs = DEFAULT_A
     runStartedAt,
     firstTimestampMs,
     model,
+    ...(effort ? { effort } : {}),
     turnOpen,
     turnEvidenceMs,
     shortRuns,
@@ -618,7 +625,7 @@ function processEvidence(snapshot, id, registry, canConfirm) {
     const matches = (item) => {
       if (item.startedAtMs && item.startedAtMs < since - CLI_SPAWN_GRACE_MS) return false;
       if (group !== "codex") return item.target === target;
-      return coreCodex ? isCoreCodexModel(item.model) : modelLane(item.model)?.id === target;
+      return coreCodex ? isCoreCodexModel(item.model) : modelLane(item.model, item.effort)?.id === target;
     };
     if (live[group]?.some(matches)) return false;
     return exits[group]?.some((item) => item.exitedAtMs >= since && item.exitedAtMs > activeThrough && matches(item)) ||
@@ -632,19 +639,14 @@ function settleProcessDelegation(delegation, processes) {
   return { ...delegation, state: "ended", outcome: "unknown" };
 }
 
-function codexWithProcesses(sessions, processes) {
-  if (!processes) return sessions;
-  const live = processes.live.codex ?? [];
-  const exits = processes.exits.codex ?? [];
-  const activityStart = (session) => Math.max(session.createdMs || 0, session.turnMs || session.startedMs || 0) || session.lastMs;
+// An observation and a process can describe the same run. Claim closest pairs once per source.
+function matchProcesses(sessions, procs, distanceOf) {
   const candidates = [];
-  for (const proc of [...live, ...exits]) {
+  for (const proc of procs) {
     if (!proc.startedAtMs) continue;
     for (const session of sessions) {
-      if (session.kind !== proc.mode || (session.model && proc.model && session.model.toLowerCase() !== proc.model.toLowerCase())) continue;
-      if (proc.exitedAtMs && proc.exitedAtMs < activityStart(session)) continue;
-      const distance = Math.abs((session.createdMs || session.startedMs || session.turnMs || session.lastMs) - proc.startedAtMs);
-      if (distance <= CODEX_SPAWN_WINDOW_MS) candidates.push({ proc, session, distance });
+      const distance = distanceOf(session, proc);
+      if (Number.isFinite(distance)) candidates.push({ proc, session, distance });
     }
   }
   // Prefer the closest pair across both live processes and exits. A rollout and a process can each be claimed once.
@@ -656,13 +658,28 @@ function codexWithProcesses(sessions, processes) {
     matched.set(session, proc);
     claimed.add(proc);
   }
+  return { matched, claimed };
+}
+
+function codexWithProcesses(sessions, processes) {
+  if (!processes) return sessions;
+  const live = processes.live.codex ?? [];
+  const exits = processes.exits.codex ?? [];
+  const activityStart = (session) => Math.max(session.createdMs || 0, session.turnMs || session.startedMs || 0) || session.lastMs;
+  const { matched, claimed } = matchProcesses(sessions, [...live, ...exits], (session, proc) => {
+    if (session.kind !== proc.mode || (session.model && proc.model && session.model.toLowerCase() !== proc.model.toLowerCase()) ||
+        (proc.exitedAtMs && proc.exitedAtMs < activityStart(session))) return Infinity;
+    const distance = Math.abs((session.createdMs || session.startedMs || session.turnMs || session.lastMs) - proc.startedAtMs);
+    return distance <= CODEX_SPAWN_WINDOW_MS ? distance : Infinity;
+  });
   const canConfirm = processes.canConfirm("codex");
   const reconciled = sessions.map((session) => {
     if (session.kind !== "exec" && session.kind !== "cli") return session;
     const proc = matched.get(session);
     if (proc && !proc.exitedAtMs) {
       const active = !session.hasEnd && (proc.mode === "exec" || session.running || session.turnMs > 0);
-      return { ...session, model: session.model ?? proc.model, running: active,
+      const effort = session.effort ?? proc.effort;
+      return { ...session, model: session.model ?? proc.model, ...(effort ? { effort } : {}), running: active,
         startedMs: active ? session.startedMs || session.turnMs || proc.startedAtMs : 0 };
     }
     if (!session.running || (!proc && (!canConfirm || processes.checkedAt - activityStart(session) < CLI_SPAWN_GRACE_MS))) return session;
@@ -670,10 +687,65 @@ function codexWithProcesses(sessions, processes) {
   });
   for (const proc of live) {
     if (claimed.has(proc)) continue;
-    reconciled.push({ model: proc.model, running: true, startedMs: proc.startedAtMs, lastMs: proc.startedAtMs, label: ACTIVITY_LABELS.other });
+    reconciled.push({ model: proc.model, effort: proc.effort, running: true, startedMs: proc.startedAtMs, lastMs: proc.startedAtMs, label: ACTIVITY_LABELS.other });
   }
-  for (const proc of exits) reconciled.push({ model: proc.model, running: false, lastMs: proc.exitedAtMs });
+  for (const proc of exits) {
+    if (!claimed.has(proc)) reconciled.push({ model: proc.model, effort: proc.effort, running: false, lastMs: proc.exitedAtMs });
+  }
   return reconciled;
+}
+
+const claudeFamily = (model) => /^(?:claude-)?(sonnet|opus|haiku)(?:-|$)/i.exec(cleanModel(model) ?? "")?.[1].toLowerCase();
+
+export function claudeModelLane(value, effort = null) {
+  const model = cleanModel(value);
+  const family = claudeFamily(model);
+  const tier = cleanEffort(effort);
+  if (!family && !tier) return null;
+  const id = family ?? "sonnet";
+  const short = id[0].toUpperCase() + id.slice(1);
+  return { ...PROVIDER_ADAPTERS.claude.model, id: `model-claude-${id}${tier ? `-${tier}` : ""}`,
+    name: `Claude · ${short}${tier ? ` (${effortName(tier)})` : ""}`, short,
+    ...(model ? { model } : {}), ...(tier ? { effort: tier } : {}) };
+}
+
+function claudeVariants(sessions, live, matched, claimed, { now, useSensor, processes, claudeExit }) {
+  const variants = new Map();
+  const add = (model, effort, running, start, last, tool, sessionStart) => {
+    if (!running && (!last || now - last > SESSION_RECENT_MS)) return;
+    const identity = claudeModelLane(model, effort);
+    const key = identity?.id ?? "claude";
+    const variant = variants.get(key) ?? { identity, workers: 0, startedMs: 0, oldest: Infinity, lastMs: 0 };
+    if (running) {
+      variant.workers++;
+      if (start > 0) variant.startedMs = Math.min(variant.startedMs || start, start);
+      if (sessionStart > 0) variant.oldest = Math.min(variant.oldest, sessionStart);
+      if (!variant.running || last >= variant.activityMs) {
+        variant.activityMs = last;
+        variant.tool = tool;
+        variant.label = claudeActivity(tool);
+      }
+      variant.running = true;
+    }
+    variant.lastMs = Math.max(variant.lastMs, last);
+    variants.set(key, variant);
+  };
+  for (const session of sessions) {
+    const proc = matched.get(session);
+    const running = live.includes(proc) || (session.sessionFresh && !session.sessionExited &&
+      (session.turnOpen === true || (session.turnOpen !== false && (!useSensor ||
+        (processes && !claudeExit && !processes.canConfirm("claude"))) && (session.last > 0 || !session.fromStart))));
+    add(session.model ?? proc?.model, session.effort ?? proc?.effort, running,
+      timestampMs(session.startedAt) || proc?.startedAtMs || 0, Math.max(session.last || session.mtime, proc?.startedAtMs ?? 0),
+      session.lastTool, proc?.startedAtMs || session.sessionStartedMs);
+  }
+  for (const proc of live) {
+    if (!claimed.has(proc)) add(proc.model, proc.effort, true, proc.startedAtMs, proc.startedAtMs, undefined, proc.startedAtMs);
+  }
+  const ordered = [...variants.values()].sort((a, b) => Number(Boolean(b.running)) - Number(Boolean(a.running)) || b.lastMs - a.lastMs);
+  // Anchor the core identity to the oldest running session, even when a different variant writes next.
+  const selected = ordered.reduce((core, variant) => variant.running && variant.oldest < core.oldest ? variant : core, ordered[0]);
+  return { primary: selected, extras: ordered.filter((variant) => variant !== selected && variant.identity) };
 }
 
 /** One optional, privacy-minimal summary of a project's newest delegation: no command, prompt, output, path, id or model. */
@@ -854,7 +926,7 @@ function watchProject(id, paths, claudeHome, { now, activeMs, readBytes, caseIns
   const project = { claude: { active: false, lastActivity: null, sessions: 0 }, delegations: [], agents: [], lastPrompt: null };
   // Internal only (never sent as is): what projectRoles turns into fixed activity labels and run start times.
   // `sessions`: Codex parent/exec sessions; `claudeModel`: newest transcript's model; `externals`: registry CLI launches.
-  const run = { claude: null, codex: null, sol: null, sessions: [], claudeModel: null, externals: [] };
+  const run = { claude: null, codex: null, sol: null, sessions: [], claudeModel: null, claudeEffort: null, externals: [] };
   // Sources that could not be read. A missing transcript directory is a genuinely empty project, not a failure.
   const failed = new Set();
 
@@ -946,7 +1018,7 @@ function watchProject(id, paths, claudeHome, { now, activeMs, readBytes, caseIns
       if (seen.activity) run.codex = seen.activity;
       if (Array.isArray(seen.sessions)) run.sessions = seen.sessions;
       for (const item of seen.shortRuns ?? []) {
-        const lane = isCoreCodexModel(item.model) ? "codex" : modelLane(item.model)?.id;
+        const lane = isCoreCodexModel(item.model) ? "codex" : modelLane(item.model, item.effort)?.id;
         if (lane) noteShortRun("codex", item.session, lane, item);
       }
       if (seen.partial) failed.add("agents");
@@ -983,14 +1055,11 @@ function watchProject(id, paths, claudeHome, { now, activeMs, readBytes, caseIns
       const turnOpen = tail.turnOpen;
       const turnMs = tail.turnEvidenceMs;
       const sessionStartedMs = (fromStart ? tail.firstTimestampMs : headStartMs) || tail.firstTimestampMs || 0;
-      const sessionExited = sessionStartedMs > 0 && claudeExits.some((proc) =>
-        proc.startedAtMs > 0 && sessionStartedMs >= proc.startedAtMs &&
-        sessionStartedMs - proc.startedAtMs <= CLI_SPAWN_GRACE_MS && turnMs <= proc.exitedAtMs);
       for (const launch of tail.externals) {
         const startedMs = timestampMs(launch.startedAt);
         const endedMs = timestampMs(launch.endedAt);
         // A launch without an end runs while its session writes; a background launch is never more than "recent" after that.
-        if (startedMs > 0) run.externals.push({ agent: launch.agent, model: launch.model, provider: launch.provider,
+        if (startedMs > 0) run.externals.push({ agent: launch.agent, model: launch.model, provider: launch.provider, effort: launch.effort,
           running: sessionFresh && !endedMs,
           startedMs, endedMs, lastMs: Math.max(startedMs, endedMs, !endedMs && sessionFresh ? mtime : 0) });
       }
@@ -1007,11 +1076,10 @@ function watchProject(id, paths, claudeHome, { now, activeMs, readBytes, caseIns
         if (startedAt) activeStarts.set(key, { startedAt, last, size, identity });
       }
       sessionStates.push({
-        file, mtime, sessionActive, sessionFresh, last, fromStart, sessionStartedMs, turnOpen, turnMs, sessionExited,
-        model: tail.model, lastTool: tail.lastTool, startedAt,
+        file, fileKey, mtime, sessionActive, sessionFresh, last, fromStart, sessionStartedMs, turnOpen, turnMs, shortRuns: tail.shortRuns,
+        model: tail.model, effort: tail.effort, lastTool: tail.lastTool, startedAt,
         shortEnd: turnOpen === false && tail.shortRuns.at(-1)?.endedMs === turnMs ? turnMs : 0,
       });
-      for (const item of tail.shortRuns) noteShortRun("claude", fileKey, "claude", item);
       // The ledger can settle a launch using observations outside the cached tail.
       parsed = ledger.reconcile(id, file, { ...tail, delegations: tail.delegations.map((item) => ({ ...item })) }, now).delegations;
     } catch {
@@ -1031,14 +1099,18 @@ function watchProject(id, paths, claudeHome, { now, activeMs, readBytes, caseIns
       everySeen.push({ file, delegation: liveness });
     }
   }
-  const sessionMatchesProc = (s, proc) =>
-    s.sessionStartedMs > 0 && proc.startedAtMs > 0 &&
-    s.sessionStartedMs >= proc.startedAtMs &&
-    s.sessionStartedMs - proc.startedAtMs <= CLI_SPAWN_GRACE_MS;
-
-  const activeProcs = processes ? liveClaude.filter((proc) => !sessionStates.some((s) =>
-    s.turnOpen === false && s.turnMs > 0 && s.turnMs >= proc.startedAtMs &&
-    processes.checkedAt <= s.turnMs && sessionMatchesProc(s, proc))) : [];
+  const { matched, claimed } = matchProcesses(sessionStates, [...liveClaude, ...claudeExits], (session, proc) => {
+    const delay = session.sessionStartedMs - proc.startedAtMs;
+    const family = claudeFamily(session.model), processFamily = claudeFamily(proc.model);
+    if ((family && processFamily && family !== processFamily) || (session.effort && proc.effort && session.effort !== proc.effort)) return Infinity;
+    return delay >= 0 && delay <= CLI_SPAWN_GRACE_MS ? delay : Infinity;
+  });
+  const stopped = new Set();
+  for (const [session, proc] of matched) {
+    session.sessionExited = proc.exitedAtMs > 0 && session.turnMs <= proc.exitedAtMs;
+    if (session.turnOpen === false && session.turnMs > 0 && processes.checkedAt <= session.turnMs) stopped.add(proc);
+  }
+  const activeProcs = liveClaude.filter((proc) => !stopped.has(proc));
   const activeCli = activeProcs.reduce((best, proc) => !best || proc.startedAtMs > best.startedAtMs ? proc : best, null);
   const claudeCliRunning = Boolean(activeCli);
 
@@ -1048,25 +1120,18 @@ function watchProject(id, paths, claudeHome, { now, activeMs, readBytes, caseIns
     s.sessionFresh && !s.sessionExited && s.turnOpen !== false &&
     (s.turnOpen === true || s.last > 0 || !s.fromStart));
 
-  const cliMatched = activeCli
-    ? sessionStates.filter((s) => s.sessionActive && s.last >= activeCli.startedAtMs &&
-        !(s.sessionStartedMs > 0 && s.sessionStartedMs < activeCli.startedAtMs && s.turnOpen === false))
-    : [];
+  const cliMatched = activeCli ? sessionStates.find((s) => matched.get(s) === activeCli && s.sessionActive) : null;
   const pickedRun =
-    cliMatched.find((s) => s.turnOpen === true && !s.sessionExited) ??
-    cliMatched[0] ??
-    openDesktopSessions[0] ??
+    cliMatched ??
+    (!activeCli ? openDesktopSessions[0] : null) ??
     (!useSensor ? sessionStates.find((s) => s.sessionFresh && !s.sessionExited) : null);
 
   if (pickedRun) {
     run.claude = { tool: pickedRun.lastTool, startedAt: pickedRun.startedAt, truncated: !pickedRun.fromStart };
   }
-  const modelSource =
-    pickedRun?.model ? pickedRun
-    : activeCli
-      ? cliMatched.find((s) => s.model)
-      : openDesktopSessions.find((s) => s.model) ?? sessionStates.find((s) => s.model);
-  if (modelSource?.model) run.claudeModel = modelSource.model;
+  const modelSource = pickedRun ?? (!activeCli ? sessionStates.find((s) => s.model || s.effort) : null);
+  run.claudeModel = modelSource?.model ?? activeCli?.model ?? null;
+  run.claudeEffort = modelSource?.effort ?? activeCli?.effort ?? null;
   run.claudeShortEnd = sessionStates.reduce((latest, s) => Math.max(latest, s.shortEnd), 0);
 
   // A project can contain both a Desktop transcript and an independent headless process.
@@ -1079,10 +1144,29 @@ function watchProject(id, paths, claudeHome, { now, activeMs, readBytes, caseIns
     if (claudeCliRunning) {
       run.claude ??= {};
       run.claude.startedAt ??= activeCli.startedAtMs > 0 ? new Date(activeCli.startedAtMs).toISOString() : null;
-      run.claudeModel ??= activeCli.model;
     }
   } else if (!anyOpenDesktopTurn && sessionStates.some((s) => s.sessionActive) && !anyActiveUnclosed) {
     project.claude.active = false;
+  }
+  const preferred = claudeModelLane(run.claudeModel, run.claudeEffort);
+  const variants = claudeVariants(sessionStates, activeProcs, matched, claimed, { now, useSensor, processes, claudeExit });
+  run.claudeVariants = variants.extras;
+  run.claudeParallel = variants.primary?.workers ?? 0;
+  if (variants.primary) {
+    const { identity, running, startedMs, tool } = variants.primary;
+    if (running && identity?.id !== preferred?.id) run.claude = { tool, startedAt: iso(startedMs) };
+    if (identity || preferred) {
+      run.claudeModel = identity?.model ?? null;
+      run.claudeEffort = identity?.effort ?? null;
+    }
+  }
+  for (const session of sessionStates) {
+    const proc = matched.get(session);
+    for (const item of session.shortRuns) {
+      const identity = claudeModelLane(item.model ?? proc?.model, item.effort ?? proc?.effort);
+      noteShortRun("claude", session.fileKey, identity && identity.id !== variants.primary?.identity?.id && variants.primary?.running
+        ? identity.id : "claude", item);
+    }
   }
   run.claudeExitedAt = !project.claude.active ? claudeExit : 0;
   // Keyed by transcript home as well as project, so a different Claude home never inherits another home's summary.
@@ -1132,6 +1216,7 @@ function projectRoles(project, neon, neonPartial, run, { now, activeMs, agents, 
   for (const session of coreSessions) codexLast = Math.max(codexLast, session.lastMs);
   const claudeLast = isoOrNull(project.claude.lastActivity);
   const claudeWorkers = running.length - codexWorkers;
+  const claudeParallel = run.claudeParallel > 1 ? run.claudeParallel : 0;
   const claudeActive = project.claude.active === true;
   const codexActive = codexWorkers > 0 || solLive || coreRunning.length > 0;
   // A running subagent can supply a fallback when there is no truncated parent run with an unknown start.
@@ -1152,16 +1237,24 @@ function projectRoles(project, neon, neonPartial, run, { now, activeMs, agents, 
   const claudeModel = cleanModel(run.claudeModel);
   // The dispatch's lane identity is internal: only its fixed target and label stay on roles.neon.
   const neonRole = neon && typeof neon === "object" ? neon : { active: false };
-  const { agent: dispatchAgent, done: dispatchDone, ...dispatch } = neonRole.dispatch ?? {};
+  let { agent: dispatchAgent, done: dispatchDone, ...dispatch } = neonRole.dispatch ?? {};
   const launchMs = timestampMs(dispatch.launchedAt);
+  if (dispatchAgent?.model && !dispatchAgent.provider && !dispatchAgent.effort) {
+    const inferred = codexLaunchLane(dispatchAgent.model, launchMs, sessions);
+    if (inferred?.effort) {
+      dispatchAgent = inferred;
+      dispatch.target = inferred.id;
+      dispatch.label = inferred.label;
+    }
+  }
   if (dispatch.live && launchMs > 0 && (dispatch.target === "codex" || dispatchAgent?.model)) {
-    const matches = dispatch.target === "codex" ? coreSessions : sessions.filter((session) => modelLane(session.model)?.id === dispatch.target);
+    const matches = dispatch.target === "codex" ? coreSessions : sessions.filter((session) => modelLane(session.model, session.effort)?.id === dispatch.target);
     const completed = matches.reduce((last, session) => Math.max(last, completionMs(session)), 0);
     if (completed >= launchMs && !matches.some((session) => session.running && (session.startedMs || session.lastMs) > completed)) dispatch.live = false;
   }
   const desktopActive = dispatch.target === "claude" ? run.claudeDesktop :
     sessions.some((item) => item.kind === "parent" && item.running &&
-      (dispatch.target === "codex" ? isCoreCodexModel(item.model) : dispatch.target === modelLane(item.model)?.id)) ||
+      (dispatch.target === "codex" ? isCoreCodexModel(item.model) : dispatch.target === modelLane(item.model, item.effort)?.id)) ||
       (dispatch.target === "codex" && codexWorkers > 0);
   let transcriptLast = 0;
   if (dispatch.live && typeof dispatch.target === "string" && dispatch.target.startsWith("model-gemini-")) {
@@ -1174,11 +1267,13 @@ function projectRoles(project, neon, neonPartial, run, { now, activeMs, agents, 
   const processEnded = dispatch.live && processes?.gone(dispatch.target, launchMs, !desktopActive && !transcriptLast, transcriptLast);
   if (processEnded) dispatch.live = false;
   const extras = extraRoles({ sessions, coreRunning, dispatch: neonRole.dispatch ? { ...dispatch, agent: dispatchAgent, done: dispatchDone || processEnded } : null,
-    externals: run.externals, agents, now, activeMs, processes, cursorRole, antigravityModels });
+    externals: run.externals, claudeVariants: run.claudeVariants, agents, now, activeMs, processes, cursorRole, antigravityModels });
   return {
     // `partial`: the Antigravity home exists but could not be fully read, so a quiet Neon is unverified.
     neon: { ...neonRole, ...(neonRole.dispatch ? { dispatch } : {}), ...(neonPartial ? { partial: true } : {}) },
-    claude: { active: claudeActive, workers: claudeWorkers, ...(claudeLast ? { lastActivity: claudeLast } : {}), ...claudeRun, ...(claudeModel ? { model: claudeModel } : {}) },
+    claude: { active: claudeActive, workers: claudeParallel || claudeWorkers,
+      ...(claudeParallel ? { claudeWorkers } : {}), ...(claudeLast ? { lastActivity: claudeLast } : {}), ...claudeRun,
+      ...(claudeModel ? { model: claudeModel } : {}), ...(run.claudeEffort ? { effort: run.claudeEffort } : {}) },
     codex: { active: codexActive, workers: codexWorkers, ...(codexLastActivity ? { lastActivity: codexLastActivity } : {}), ...codexRun },
     // Additive model lanes and parallel Codex runs.
     ...(extras.length ? { extras } : {}),
@@ -1187,7 +1282,8 @@ function projectRoles(project, neon, neonPartial, run, { now, activeMs, agents, 
 const timing = (activity, startedAt) => ({ activity, ...(startedAt ? { startedAt } : {}) });
 const iso = (ms) => (ms > 0 ? new Date(ms).toISOString() : null);
 const fixedActivity = (label) => Object.values(ACTIVITY_LABELS).includes(label) ? label : ACTIVITY_LABELS.other;
-const MAX_EXTRAS = 8;
+const MAX_EXTRAS = 12;
+const parallelWorkers = (workers) => Number.isInteger(workers) && workers > 1 ? { workers: Math.min(workers, 999) } : {};
 const EXTRA_ID = /^[a-z0-9][a-z0-9-]{1,39}$/;
 const LANE_ACTIVITIES = new Set([...Object.values(ACTIVITY_LABELS), ...Object.values(FOCUS_LABELS)]);
 const isExtraId = (id) => typeof id === "string" && EXTRA_ID.test(id) && !RESERVED_IDS.has(id);
@@ -1203,18 +1299,29 @@ function cursorSignals(id, cursor, sensorSnapshot, processes, now) {
   const transcriptStart = timestampMs(observed?.startedAt);
   const transcriptLast = timestampMs(observed?.lastActivity);
   const exits = processes?.exits.cursor ?? [];
-  const transcriptExit = observed?.active === true && transcriptStart && !live.length ? exits.reduce((latest, proc) =>
+  const transcripts = observed?.active === true ? observed.activeTranscripts ?? [{ startedMs: transcriptStart, lastMs: transcriptLast }] : [];
+  const transcriptExit = transcripts.length === 1 && transcriptStart && !live.length ? exits.reduce((latest, proc) =>
     proc.startedAtMs > 0 && proc.startedAtMs <= transcriptStart + CLI_SPAWN_GRACE_MS && proc.exitedAtMs >= transcriptLast
       ? Math.max(latest, proc.exitedAtMs) : latest, 0) : 0;
   const last = exits.reduce((latest, proc) => proc.mode === "headless" ? Math.max(latest, proc.exitedAtMs) : latest,
     Math.max(transcriptLast, transcriptExit, cliStart));
-  const transcriptActive = observed?.active === true && !transcriptExit;
+  const { matched } = matchProcesses(transcriptExit ? [] : transcripts, [...headless, ...exits.filter((proc) => proc.mode === "headless")],
+    (transcript, proc) => {
+      const delay = transcript.startedMs - proc.startedAtMs;
+      return delay >= 0 && delay <= CLI_SPAWN_GRACE_MS && (!proc.exitedAtMs || proc.exitedAtMs >= transcript.lastMs) ? delay : Infinity;
+    });
+  const activeTranscripts = transcriptExit ? [] : transcripts.filter((transcript) => !matched.get(transcript)?.exitedAtMs);
+  const transcriptActive = activeTranscripts.length > 0;
   const active = transcriptActive || headless.length > 0;
-  const startedAt = transcriptActive ? iso(transcriptStart) : iso(cliStart);
+  const transcriptWorkers = !transcriptActive ? 0 : observed.activeTranscripts ? activeTranscripts.length : parallelWorkers(observed.workers).workers ?? 1;
+  const shared = activeTranscripts.filter((transcript) => matched.has(transcript)).length;
+  const workers = headless.length + transcriptWorkers - shared;
+  const startedAt = transcriptActive ? iso(Math.min(...activeTranscripts.map((transcript) => transcript.startedMs))) : iso(cliStart);
   const label = typeof observed?.activity === "string" ? observed.activity.normalize("NFC") : undefined;
   const activity = transcriptActive ? fixedActivity(label) : headless.length ? ACTIVITY_LABELS.run : label && fixedActivity(label);
   const role = active || (last > 0 && now >= last && now - last <= SESSION_RECENT_MS) ? {
     ...PROVIDER_ADAPTERS.cursor.lane, active, status: active ? "running" : "recent",
+    ...parallelWorkers(workers),
     ...(activity ? { activity } : {}), ...(startedAt ? { startedAt } : {}), ...(last ? { lastActivity: iso(last) } : {}),
   } : undefined;
   return { ide: presence.length ? { open: true, ides: presence } : undefined, role };
@@ -1230,14 +1337,33 @@ function laneDispatch(value) {
   return { target, label, live, ...(launchedAt ? { launchedAt } : {}) };
 }
 
+function retainParallelStarts(project, previous, now) {
+  const starts = new Map();
+  for (const lane of project.lanes) {
+    if (!lane.active || !lane.startedAt) continue;
+    const key = lane.id === "claude" ? `claude:${lane.short}:${lane.effort ?? ""}` : lane.id;
+    const old = previous?.get(key);
+    const workers = Math.max(1, lane.workers ?? 1);
+    const sourceStart = lane.startedAt;
+    // Keep the current lane run when its membership changes between consecutive active snapshots.
+    if (old && (old.sourceStart === sourceStart ||
+        (old.workers !== workers && Math.max(old.workers, workers) > 1 && timestampMs(sourceStart) <= old.observedAt))) {
+      lane.startedAt = old.startedAt;
+      const role = lane.kind === "core" ? project.roles[lane.id] : project.roles.extras?.find((entry) => entry.id === lane.id);
+      if (role) role.startedAt = lane.startedAt;
+    }
+    starts.set(key, { workers, sourceStart, startedAt: lane.startedAt, observedAt: now });
+  }
+  return starts;
+}
+
 // Build the canonical contract from the same evidence as the legacy roles, without changing them.
 function projectLanes(project, registry, { neonReadFailed, cursorPartial, registryPartial, sensorPartial, claudeShortEnd, now }) {
   const { neon, claude, codex, extras = [] } = project.roles;
   const agentsFailed = project.partial?.includes("agents") === true;
   const transcriptsFailed = project.partial?.includes("transcripts") === true;
   const workersPartial = agentsFailed || transcriptsFailed;
-  const family = /^(?:claude-)?(sonnet|opus|haiku)(?:-|$)/i.exec(cleanModel(claude.model) ?? "")?.[1].toLowerCase();
-  const claudeName = family ? family[0].toUpperCase() + family.slice(1) : "Sonnet";
+  const claudeIdentity = claudeModelLane(claude.model, claude.effort);
   const dispatch = laneDispatch(neon.dispatch);
 
   const lane = ({ id, kind, provider, name, short, role }, source, { active = source.active === true, partial = false, withWorkers = false } = {}) => {
@@ -1248,8 +1374,12 @@ function projectLanes(project, registry, { neonReadFailed, cursorPartial, regist
     const activity = typeof source.activity === "string" ? source.activity.normalize("NFC") : null;
     const startedAt = active ? isoOrNull(source.startedAt) : null;
     const workers = source.workers;
+    const effort = cleanEffort(source.effort);
     return { id, kind, provider, name, short, role, status, active,
-      ...(withWorkers && !agentsFailed && Number.isInteger(workers) && workers >= 0 && workers <= 999 ? { workers } : {}),
+      ...(withWorkers && !agentsFailed && Number.isInteger(workers) && workers >= 0 && workers <= 999
+        ? { workers } : !withWorkers || source.claudeWorkers !== undefined ? parallelWorkers(workers) : {}),
+      ...(Number.isInteger(source.claudeWorkers) ? { claudeWorkers: source.claudeWorkers } : {}),
+      ...(effort ? { effort } : {}),
       ...(model ? { model } : {}), ...(LANE_ACTIVITIES.has(activity) ? { activity } : {}),
       ...(startedAt ? { startedAt } : {}), ...(Number.isFinite(last) ? { lastActivity: new Date(last).toISOString() } : {}),
       ...(partial ? { partial: true } : {}) };
@@ -1257,7 +1387,7 @@ function projectLanes(project, registry, { neonReadFailed, cursorPartial, regist
   const lanes = [
     { ...lane(PROVIDER_ADAPTERS.antigravity.core, { ...neon, activity: neon.focus },
       { partial: neonReadFailed || neon.partial === true }), ...(dispatch ? { dispatch } : {}) },
-    lane({ ...PROVIDER_ADAPTERS.claude.core, name: `Claude · ${claudeName}`, short: claudeName },
+    lane({ ...PROVIDER_ADAPTERS.claude.core, name: claudeIdentity?.name ?? "Claude · Sonnet", short: claudeIdentity?.short ?? "Sonnet" },
       !claude.active && claudeShortEnd ? { ...claude, lastActivity: iso(claudeShortEnd) } : claude,
       { active: claude.active || claude.workers > 0, partial: workersPartial || registryPartial || sensorPartial.claude, withWorkers: true }),
     lane(PROVIDER_ADAPTERS.codex.core, codex,
@@ -1273,11 +1403,10 @@ function projectLanes(project, registry, { neonReadFailed, cursorPartial, regist
     } else if (id.startsWith("codex-slot-") && !registry.some((agent) => agent.id === id)) {
       lanes.push(lane({ ...PROVIDER_ADAPTERS.codex.parallel, id, name, short }, extra, { partial: agentsFailed || sensorPartial.codex }));
     } else if (id.startsWith("model-")) {
-      const isAntigravity = Boolean(antigravityModelLane(extra.model));
-      const descriptor = isAntigravity ? PROVIDER_ADAPTERS.antigravity.model : PROVIDER_ADAPTERS.codex.model;
-      const partial = isAntigravity
-        ? sensorPartial.extras || neonReadFailed || neon.partial === true
-        : workersPartial || sensorPartial.codex;
+      const provider = extra.provider ?? (antigravityModelLane(extra.model) ? "antigravity" : "codex");
+      const descriptor = PROVIDER_ADAPTERS[provider].model;
+      const partial = descriptor.provider === "antigravity" ? sensorPartial.extras || neonReadFailed || neon.partial === true
+        : workersPartial || sensorPartial[descriptor.provider] || (descriptor.provider === "cursor" && cursorPartial);
       lanes.push(lane({ ...descriptor, id, name, short }, extra, { partial }));
     } else {
       lanes.push(lane({ ...PROVIDER_ADAPTERS.external.lane, id, name, short }, extra,
@@ -1295,13 +1424,25 @@ function projectLanes(project, registry, { neonReadFailed, cursorPartial, regist
  * Dynamic lanes of one project, with running lanes first. Concurrent Codex slots take capacity in run order and
  * vanish when they stop running. Other lanes keep id order and are dropped after SESSION_RECENT_MS of inactivity.
  */
-function extraRoles({ sessions, coreRunning, dispatch, externals, agents, now, activeMs, processes, cursorRole, antigravityModels }) {
+function codexLaunchLane(model, startedMs, sessions) {
+  let closest = DISPATCH_GRACE_MS + 1;
+  let effort;
+  for (const session of sessions) {
+    if (session.model?.toLowerCase() !== model.toLowerCase()) continue;
+    const distance = completionMs(session) === startedMs && startedMs > 0 ? 0
+      : Math.min(...[session.createdMs, session.turnMs, session.startedMs].filter((at) => at > 0).map((at) => Math.abs(at - startedMs)));
+    if (distance < closest) { closest = distance; effort = session.effort; }
+  }
+  return modelLane(model, effort);
+}
+
+function extraRoles({ sessions, coreRunning, dispatch, externals, claudeVariants, agents, now, activeMs, processes, cursorRole, antigravityModels }) {
   const lanes = new Map();
   const lane = (identity) => {
     let entry = lanes.get(identity.id);
     if (!entry) {
       entry = { id: identity.id, name: identity.name, short: identity.short, role: identity.role, active: false, lastMs: 0, startedMs: 0,
-        launchMs: 0, completeMs: 0, activity: null, ...(identity.model ? { model: identity.model } : {}) };
+        launchMs: 0, completeMs: 0, workers: 0, activity: null, model: identity.model, provider: identity.provider, effort: identity.effort };
       lanes.set(identity.id, entry);
     }
     return entry;
@@ -1310,25 +1451,37 @@ function extraRoles({ sessions, coreRunning, dispatch, externals, agents, now, a
     entry.lastMs = Math.max(entry.lastMs, lastMs, startedMs);
     if (!running) return;
     // The newest running source names the activity and its start.
-    if (!entry.active || startedMs > entry.startedMs) { entry.startedMs = startedMs; entry.activity = activity ?? entry.activity; }
+    if (!entry.active || startedMs > entry.activityStart) { entry.activityStart = startedMs; entry.activity = activity ?? entry.activity; }
+    if (startedMs > 0) entry.startedMs = Math.min(entry.startedMs || startedMs, startedMs);
     entry.active = true;
     entry.activity ??= ACTIVITY_LABELS.other;
   };
   for (const session of sessions) {
     if (isCoreCodexModel(session.model)) continue;
-    const identity = modelLane(session.model);
+    const identity = modelLane(session.model, session.effort);
     if (identity) {
       const entry = lane(identity);
       entry.completeMs = Math.max(entry.completeMs, completionMs(session));
+      if (session.running) entry.workers++;
       touch(entry, { running: session.running, startedMs: session.startedMs, lastMs: session.lastMs, activity: session.label });
     }
+  }
+  for (const variant of claudeVariants) {
+    const entry = lane(variant.identity);
+    entry.workers = variant.workers;
+    touch(entry, { running: variant.running, startedMs: variant.startedMs, lastMs: variant.lastMs, activity: variant.label });
   }
   const registry = new Map(agents.map((agent) => [agent.id, agent]));
   const resolveExtraProc = (proc) => registry.get(proc.target) ??
     (typeof proc.target === "string" && proc.target.startsWith("model-") ? antigravityModelLane(proc.model) : null);
-  for (const proc of processes?.live.extras ?? []) {
+  const liveExtras = processes?.live.extras ?? [];
+  for (const proc of liveExtras) {
     const identity = resolveExtraProc(proc);
-    if (identity && identity.id === proc.target) touch(lane(identity), { running: true, startedMs: proc.startedAtMs });
+    if (identity && identity.id === proc.target) {
+      const entry = lane(identity);
+      entry.workers++;
+      touch(entry, { running: true, startedMs: proc.startedAtMs });
+    }
   }
   for (const proc of processes?.exits.extras ?? []) {
     const identity = resolveExtraProc(proc);
@@ -1336,7 +1489,7 @@ function extraRoles({ sessions, coreRunning, dispatch, externals, agents, now, a
   }
   if (dispatch?.agent && typeof dispatch.agent.id === "string" && dispatch.agent.id === dispatch.target) {
     const identity = registry.get(dispatch.target) ?? (dispatch.target.startsWith("model-")
-      ? (dispatch.agent.provider === "antigravity" ? antigravityModelLane(dispatch.agent.model) : modelLane(dispatch.agent.model))
+      ? (dispatch.agent.provider === "antigravity" ? antigravityModelLane(dispatch.agent.model) : modelLane(dispatch.agent.model, dispatch.agent.effort))
       : null);
     const at = timestampMs(dispatch.launchedAt);
     if (identity && identity.id === dispatch.target && at > 0) {
@@ -1346,24 +1499,36 @@ function extraRoles({ sessions, coreRunning, dispatch, externals, agents, now, a
       touch(entry, { running: dispatch.live === true, startedMs: at, lastMs: at, activity: ACTIVITY_LABELS.other });
     }
   }
-  for (const launch of externals) {
-    const identity = registry.get(launch.agent) ??
-      (launch.provider === "antigravity" ? antigravityModelLane(launch.model) : modelLane(launch.model));
-    if (!identity) continue;
-    const entry = lane(identity);
+  const launches = externals.flatMap((launch) => {
+    const identity = registry.get(launch.agent) ?? (launch.provider === "antigravity" ? antigravityModelLane(launch.model)
+      : launch.effort ? modelLane(launch.model, launch.effort) : launch.model ? codexLaunchLane(launch.model, launch.startedMs, sessions) : null);
+    return identity ? [{ ...launch, agent: identity.id, identity }] : [];
+  });
+  const externalLaunches = launches.filter((launch) => registry.has(launch.agent) && launch.running && !launch.endedMs);
+  const { matched: matchedLaunches } = matchProcesses(externalLaunches, liveExtras, (launch, proc) => {
+    const delay = proc.startedAtMs - launch.startedMs;
+    return launch.agent === proc.target && delay >= -CLI_SPAWN_GRACE_MS && delay <= DISPATCH_GRACE_MS ? Math.abs(delay) : Infinity;
+  });
+  for (const launch of launches) {
+    const entry = lane(launch.identity);
     entry.launchMs = Math.max(entry.launchMs, launch.startedMs);
     if (launch.endedMs || processes?.gone(launch.agent, launch.startedMs)) entry.completeMs = Math.max(entry.completeMs, launch.endedMs || launch.startedMs);
   }
-  for (const launch of externals) {
+  for (const launch of launches) {
     const entry = lanes.get(launch.agent);
-    if (entry) touch(entry, { running: launch.running && launch.startedMs > entry.completeMs,
-      startedMs: launch.startedMs, lastMs: launch.lastMs, activity: ACTIVITY_LABELS.run });
+    const registered = registry.has(launch.agent);
+    const running = launch.running && (registered
+      ? matchedLaunches.has(launch) || (!launch.endedMs && !processes?.gone(launch.agent, launch.startedMs))
+      : launch.startedMs > entry.completeMs);
+    if (running && registered && !matchedLaunches.has(launch)) entry.workers++;
+    touch(entry, { running, startedMs: launch.startedMs, lastMs: launch.lastMs, activity: ACTIVITY_LABELS.run });
   }
   for (const item of antigravityModels) {
     const identity = antigravityModelLane(item?.model);
     if (!identity || isCoreAntigravityModel(identity.model)) continue;
     const entry = lane(identity);
     const running = item.active === true;
+    if (running) entry.workers = Math.max(entry.workers, parallelWorkers(item.workers).workers ?? 1);
     const activity = fixedActivity(item.activity);
     touch(entry, { running, startedMs: timestampMs(item.startedAt), lastMs: timestampMs(item.lastActivity), activity });
     // A transcript can identify the work even when process or dispatch evidence has a newer start.
@@ -1393,6 +1558,9 @@ function extraRoles({ sessions, coreRunning, dispatch, externals, agents, now, a
     .slice(0, MAX_EXTRAS)
     .map((entry) => entry.id === "cursor" ? entry : ({ id: entry.id, name: entry.name, short: entry.short, role: entry.role, active: entry.active,
       ...(entry.model ? { model: entry.model } : {}),
+      ...(entry.provider === "claude" || entry.provider === "cursor" ? { provider: entry.provider } : {}),
+      ...(entry.effort ? { effort: entry.effort } : {}),
+      ...parallelWorkers(entry.workers),
       ...(entry.active && entry.activity ? { activity: entry.activity } : {}),
       ...(entry.active && iso(entry.startedMs) ? { startedAt: iso(entry.startedMs) } : {}),
       ...(iso(entry.lastMs) ? { lastActivity: iso(entry.lastMs) } : {}) }));
@@ -1573,6 +1741,7 @@ export function watchProjects({
   const projects = {};
   const activeStarts = new Map();
   const shortRunsByProject = new Map();
+  const laneStartsByProject = new Map();
   for (const [id, paths] of watchedRoots) {
     const previousShortRuns = state.shortRunsByProject.get(id);
     const seenShortRuns = previousShortRuns ?? new Map();
@@ -1601,11 +1770,14 @@ export function watchProjects({
       { now, activeMs, agents: registry, processes, cursorRole: cursor.role, antigravityModels });
     projects[id].lanes = projectLanes(projects[id], registry, { neonReadFailed, cursorPartial, registryPartial, sensorPartial,
       claudeShortEnd: watched.run.claudeShortEnd, now });
+    const previous = state.laneStartsByProject?.get(id);
+    laneStartsByProject.set(id, { root: paths[0], starts: retainParallelStarts(projects[id], previous?.root === paths[0] ? previous.starts : null, now) });
   }
   // Only readable active sessions from this poll survive, at most MAX_SESSIONS per watched project.
   runStarts.clear();
   for (const [key, start] of activeStarts) runStarts.set(key, start);
   state.shortRunsByProject = shortRunsByProject;
+  state.laneStartsByProject = laneStartsByProject;
   state.configuredIds = configuredIds;
   shortRuns.sort((a, b) => a.endedMs - b.endedMs || a.startedMs - b.startedMs ||
     a.project.localeCompare(b.project, "en") || a.lane.localeCompare(b.lane, "en") || a.session.localeCompare(b.session, "en"));

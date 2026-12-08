@@ -439,7 +439,7 @@ test("lane text: credential-shaped names are rejected, whole or as a token", () 
 test("lanes: a malformed dynamic lane falls back to its legacy extra, canonical ones first and capped", () => {
   const desk = snap({ relay: { ...withExtras([extra("fable"), extra("lane-0")]), lanes: [dynamicLane("fable", { status: "bad" }), dynamicLane("lane-0")] } }).desks.relay;
   assert.deepEqual(deskRoles(desk).extras.map((item) => [item.id, item.active]), [["lane-0", false], ["fable", true]]);
-  const ids = Array.from({ length: 8 }, (_, i) => "lane-" + i);
+  const ids = Array.from({ length: 12 }, (_, i) => "lane-" + i);
   const full = snap({ relay: { ...withExtras([extra("fable")]), lanes: ids.map((id) => dynamicLane(id)) } }).desks.relay;
   assert.deepEqual(deskRoles(full).extras.map((item) => item.id), ids);
 });

@@ -603,7 +603,7 @@ function liveCard(card: ActiveCard): HTMLElement {
       el("span", { class: "board-live-timer" })),
     el("p", { class: "board-live-label", attrs: { id: `board-live-ctx-${card.id}` } }),
     el("ul", { class: "board-lane-chips" }, ...card.lanes.map((lane) => el("li", { class: "board-lane-chip", data: { hue: lane.hueKey } },
-      hueDot(lane.hueKey), el("b", { text: lane.short }), el("span", { class: "board-lane-activity" }), el("span", { class: "board-lane-timer" })))),
+      hueDot(lane.hueKey), el("b", { text: lane.short }), el("span", { class: "board-lane-detail" }), el("span", { class: "board-lane-activity" }), el("span", { class: "board-lane-timer" })))),
     el("div", { class: "board-live-rail", attrs: { "aria-hidden": "true" } }, el("span")));
 }
 
@@ -642,6 +642,7 @@ function paintCards(cards: ActiveCard[], empty: string | null): void {
     node.querySelectorAll<HTMLElement>(".board-lane-chip").forEach((chip, at) => {
       const lane = card.lanes[at];
       setData(chip, "watchdog", String(lane.watchdog));
+      setOptional(chip.querySelector<HTMLElement>(".board-lane-detail")!, lane.detail);
       setOptional(chip.querySelector<HTMLElement>(".board-lane-activity")!, lane.activity);
       setOptional(chip.querySelector<HTMLElement>(".board-lane-timer")!, lane.elapsedText);
     });

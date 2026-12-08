@@ -3,7 +3,7 @@ import { activityTime } from "./claude-activity.ts";
 import { deskRoles, unverifiedLanes, type BrainHygiene, type Connection, type Desk, type OfficeSnapshot } from "./office-snapshot.ts";
 import { activeRoles, connectionText, deskFacts, handoffStatus, roomState, stateLine, syncText, type RoomState } from "./studio-live.ts";
 // A cycle with flow-map-model.ts (it imports the room helpers below): safe because neither module uses the other while loading.
-import { RECENT_MS, WATCHDOG_MS, formatElapsed, projectLinkId } from "./flow-map-model.ts";
+import { RECENT_MS, WATCHDOG_MS, effortName, formatElapsed, projectLinkId } from "./flow-map-model.ts";
 import type { FeedEvent } from "./event-feed.ts";
 
 /**
@@ -152,7 +152,8 @@ export function projectDetail(room: RoomConfig, connection: Connection, snapshot
 
 /* Mission-control telemetry: additive projections beside boardView() and projectDetail(). Deterministic, no DOM. */
 export type LaneHueKey = "neon" | "claude" | "codex" | "extra";
-export type ActiveLaneChip = { id: string; short: string; hueKey: LaneHueKey; model?: string; activity?: string; elapsedMs?: number; elapsedText?: string; watchdog: boolean };
+/** `detail`: the effort and, above one, the parallel run count ("High ×5"). */
+export type ActiveLaneChip = { id: string; short: string; hueKey: LaneHueKey; detail?: string; model?: string; activity?: string; elapsedMs?: number; elapsedText?: string; watchdog: boolean };
 /** `watchdogPct`: the longest timed run as a share of the watchdog threshold, capped at 100. */
 export type ActiveCard = { id: string; name: string; label: string; context?: string; maxElapsedMs?: number; watchdog: boolean; watchdogPct: number; lanes: ActiveLaneChip[] };
 export type BoardKpis = {
@@ -252,7 +253,7 @@ function completedIn(history: TelemetryHistory, projectId?: string): number {
   return finishes.completed(projectId);
 }
 
-type LaneRead = { id: string; name: string; short: string; hueKey: LaneHueKey; running: boolean; model?: string; activity?: string; startedAt?: number; lastActivityAt?: number };
+type LaneRead = { id: string; name: string; short: string; hueKey: LaneHueKey; running: boolean; effort?: string; workers?: number; model?: string; activity?: string; startedAt?: number; lastActivityAt?: number };
 
 /** Every lane of one desk through deskRoles() (canonical lanes first, legacy roles as fallback), as the flow map reads them. */
 function deskLanes(desk: Desk | undefined): LaneRead[] {
@@ -263,14 +264,14 @@ function deskLanes(desk: Desk | undefined): LaneRead[] {
   const claudeShort = family ? family[0].toUpperCase() + family.slice(1).toLowerCase() : "Claude";
   const neonModel = desk?.lanes?.find((lane) => lane.id === "neon")?.model;
   return [
-    { id: "neon", name: "Antigravity · Neon", short: "Neon", hueKey: "neon", running: neon.active, model: neonModel, activity: neon.focus,
+    { id: "neon", name: "Antigravity · Neon", short: "Neon", hueKey: "neon", running: neon.active, model: neonModel, activity: neon.focus, workers: neon.workers,
       startedAt: neon.startedAt ?? (neon.dispatch?.live ? neon.dispatch.launchedAt : undefined), lastActivityAt: neon.lastActivityAt },
-    { id: "claude", name: "Claude", short: claudeShort, hueKey: "claude", running: claude.active || claude.workers > 0, model: claude.model, activity: claude.activity,
+    { id: "claude", name: "Claude", short: claudeShort, hueKey: "claude", running: claude.active || claude.workers > 0, model: claude.model, activity: claude.activity, effort: claude.effort, workers: claude.workers,
       startedAt: claude.startedAt, lastActivityAt: claude.lastActivityAt },
-    { id: "codex", name: "Codex", short: "Codex", hueKey: "codex", running: codex.active, model: codex.model, activity: codex.activity,
+    { id: "codex", name: "Codex", short: "Codex", hueKey: "codex", running: codex.active, model: codex.model, activity: codex.activity, effort: codex.effort,
       startedAt: codex.startedAt, lastActivityAt: codex.lastActivityAt },
     ...(extras ?? []).map((extra): LaneRead => ({ id: extra.id, name: extra.name, short: extra.short, hueKey: "extra", running: extra.active, model: extra.model,
-      activity: extra.activity, startedAt: extra.startedAt, lastActivityAt: extra.lastActivityAt })),
+      activity: extra.activity, effort: extra.effort, workers: extra.workers, startedAt: extra.startedAt, lastActivityAt: extra.lastActivityAt })),
   ];
 }
 
@@ -298,8 +299,10 @@ export function boardTelemetry(connection: Connection, snapshot: OfficeSnapshot 
   const running = live ? watched.filter((room) => roomState(room, connection, snapshot) === "running") : [];
   const activeCards = running.map((room): ActiveCard => {
     const lanes = deskLanes(snapshot!.desks[room.watchKey!]).filter((lane) => lane.running)
-      .map(({ id, short, hueKey, model, activity, startedAt }): ActiveLaneChip => ({ id, short, hueKey, ...(model ? { model } : {}),
-        ...(activity ? { activity } : {}), ...laneTimer(startedAt, now) }));
+      .map(({ id, short, hueKey, model, activity, effort, workers, startedAt }): ActiveLaneChip => {
+        const detail = [effort ? effortName(effort) : "", workers !== undefined && workers > 1 ? `×${workers}` : ""].filter(Boolean).join(" ");
+        return { id, short, hueKey, ...(detail ? { detail } : {}), ...(model ? { model } : {}), ...(activity ? { activity } : {}), ...laneTimer(startedAt, now) };
+      });
     const timed = lanes.flatMap((lane) => (lane.elapsedMs === undefined ? [] : [lane.elapsedMs]));
     const maxElapsedMs = timed.length ? Math.max(...timed) : undefined;
     const context = cardContext(snapshot!.desks[room.watchKey!]);

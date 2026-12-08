@@ -33,6 +33,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { OUTCOME_LABELS, STALE_MS } from "./agent-activity.mjs";
 import { cleanModel } from "./src/model-name.mjs";
+import { cleanEffort, effortName } from "./provider-adapters.mjs";
 import { parseIsoTimestamp } from "./src/telemetry-time.mjs";
 
 const THREAD_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
@@ -61,7 +62,7 @@ export const EXEC_LIVE_MS = 600000;
 /** A finished or quiet session is still reported as recent for this long (the flow map's RECENT_MS). */
 export const SESSION_RECENT_MS = 15 * 60 * 1000;
 const DEFAULT_ACTIVE_MS = 120000;
-const MAX_SESSIONS = 6; // newest rollouts read per project
+const MAX_SESSIONS = 24; // bounded per project, with room for parallel runs across the 12 dynamic lanes
 export const SHORT_RUN_MS = 3000;
 export const MAX_SHORT_RUNS = 200;
 
@@ -72,15 +73,20 @@ export const isCoreCodexModel = (model) => !model;
  * A dynamic flow-map lane for a distinct model: a deterministic id ("model-gpt-6-2-astra"), a display name ("Astra 6.2"
  * for gpt-<version>-<word>, else "Codex · <model>"), a short name and the fixed dispatch label. null for an invalid model.
  */
-export function modelLane(value) {
+export function modelLane(value, effort = null) {
   const model = cleanModel(value);
   if (!model) return null;
-  const slug = model.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 33).replace(/-+$/, "");
+  const tier = cleanEffort(effort);
+  const suffix = tier ? `-${tier}` : "";
+  const slug = model.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, tier ? 34 - suffix.length : 33).replace(/-+$/, "");
   const named = /^gpt-(\d+(?:\.\d+)*)-([a-z]+)$/i.exec(model);
   const word = named ? named[2][0].toUpperCase() + named[2].slice(1).toLowerCase() : null;
-  const name = word ? `${word} ${named[1]}` : `Codex · ${model}`;
+  const base = word ? `${word} ${named[1]}` : `Codex · ${model}`;
+  const detail = tier ? ` (${effortName(tier)})` : "";
+  const name = tier ? base.slice(0, 48 - detail.length).trimEnd() + detail : base;
   const short = (word ?? model).slice(0, 16);
-  return { id: "model-" + slug, name, short, role: "Dynamic model", model, label: `Dispatch ${word ? name : short}` };
+  return { id: "model-" + slug + suffix, name, short, role: "Dynamic model", model,
+    ...(tier ? { effort: tier } : {}), label: `Dispatch ${tier || word ? name : short}` };
 }
 
 /**
@@ -391,7 +397,7 @@ export class CodexActivity {
   sessionState(entry, now) {
     let state = this.sessions.get(entry.id);
     if (!state) {
-      state = { ...newState(entry), kind: entry.meta.kind, model: null, modelMs: 0, turnMs: 0, completeMs: 0, abortMs: 0,
+      state = { ...newState(entry), kind: entry.meta.kind, model: null, modelMs: 0, effort: null, effortMs: 0, turnMs: 0, completeMs: 0, abortMs: 0,
         toolName: null, toolMs: 0, activityMs: 0, shortStart: null, shortRuns: [] };
       this.sessions.set(entry.id, state);
     }
@@ -401,7 +407,7 @@ export class CodexActivity {
 
   readSession(state, entry) {
     if (state.baselined && entry.size < state.offset) {
-      Object.assign(state, { model: null, modelMs: 0, turnMs: 0, completeMs: 0, abortMs: 0, activityMs: 0, toolMs: 0,
+      Object.assign(state, { model: null, modelMs: 0, effort: null, effortMs: 0, turnMs: 0, completeMs: 0, abortMs: 0, activityMs: 0, toolMs: 0,
         toolName: null, offset: 0, baselined: false, shortStart: null, shortRuns: [] });
     }
     const { records, dropFirst } = readLines(entry.path, state, entry.size, SESSION_TOKENS, this.initialBytes);
@@ -418,6 +424,7 @@ export class CodexActivity {
       if (record.type === "turn_context") {
         const model = cleanModel(p.model);
         if (model && at >= state.modelMs) { state.model = model; state.modelMs = at; }
+        if (at >= state.effortMs) { state.effort = cleanEffort(p.effort); state.effortMs = at; }
         continue;
       }
       const tool = toolName(record);
@@ -430,7 +437,7 @@ export class CodexActivity {
         const start = state.shortStart;
         if (start && (!start.id || !p.turn_id || start.id === p.turn_id) && at >= start.at) {
           if (p.type === "task_complete" && at - start.at < SHORT_RUN_MS) {
-            state.shortRuns.push({ startedMs: start.at, endedMs: at, model: state.model });
+            state.shortRuns.push({ startedMs: start.at, endedMs: at, model: state.model, ...(state.effort ? { effort: state.effort } : {}) });
             if (state.shortRuns.length > MAX_SHORT_RUNS) state.shortRuns.shift();
           }
           state.shortStart = null;
@@ -456,6 +463,7 @@ export class CodexActivity {
     return {
       kind: state.kind,
       model: state.model,
+      ...(state.effort ? { effort: state.effort } : {}),
       running,
       createdMs,
       label: running ? codexActivity(state.toolMs >= state.turnMs ? state.toolName : null) : null,

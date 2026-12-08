@@ -5,6 +5,7 @@ import { win32 } from "node:path";
 import { antigravityModelLane, cleanGeminiModel, isCoreAntigravityModel } from "./antigravity-activity.mjs";
 import { createWorkspaceMatcher, fileUriPath } from "./cursor-activity.mjs";
 import { cleanModel } from "./src/model-name.mjs";
+import { cleanEffort, codexConfigEffort } from "./provider-adapters.mjs";
 
 const SHELLS = ["pwsh", "powershell", "cmd"];
 const IDE_HOSTS = new Map([["cursor", "cursor"], ["code", "vscode"], ["antigravity", "antigravity"]]);
@@ -64,7 +65,7 @@ function argv(command) {
 function parseArgs(args, cli) {
   const dirs = [];
   const modelFamily = cli === "claude" ? CLAUDE_MODEL : cli === "codex" ? CODEX_MODEL : null;
-  let cwd, subcommand, model = null, print = false, stream = false, utility = false;
+  let cwd, subcommand, model = null, effort = null, print = false, stream = false, utility = false;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg === "--") break;
@@ -81,12 +82,14 @@ function parseArgs(args, cli) {
         model = cli === "agy" ? cleanGeminiModel(value)
           : typeof value === "string" && modelFamily?.test(value) ? cleanModel(value.toLowerCase()) : null;
       }
+      if (cli === "claude" && flag === "--effort") effort = cleanEffort(value);
+      if (cli === "codex" && (flag === "-c" || flag === "--config")) effort = codexConfigEffort(value) ?? effort;
       if (flag === "--input-format" && value === "stream-json") stream = true;
     } else if (!arg.startsWith("-")) {
       subcommand ??= arg;
     }
   }
-  return { cwd, dirs, subcommand, model, print, stream, utility };
+  return { cwd, dirs, subcommand, model, effort, print, stream, utility };
 }
 
 function ideProjects(args, workspace, isDirectory, detectWorkspace) {
@@ -257,7 +260,8 @@ function classifySample(records, { roots = new Map(), agents = [], isDirectory =
     const mode = ((cli === "claude" || cursor || cli === "agy") && options.print) || (cursor && options.subcommand === "exec") ? "headless"
       : cli === "codex" && ["exec", "e"].includes(options.subcommand) ? "exec" : "cli";
     candidates.set(pid, { project, shim, parentPid: parents[0]?.ProcessId, group: cursor ? "cursor" : extra ? "extras" : cli,
-      process: { target: cursor ? "cursor" : agyLane ? agyLane.id : extra ?? cli, mode, model, startedAtMs, pid } });
+      process: { target: cursor ? "cursor" : agyLane ? agyLane.id : extra ?? cli, mode, model, startedAtMs, pid,
+        ...(options.effort ? { effort: options.effort } : {}) } });
   }
   for (const candidate of [...candidates.values()]) {
     if (candidate.shim || candidate.group !== "codex") continue;
@@ -265,6 +269,7 @@ function classifySample(records, { roots = new Map(), agents = [], isDirectory =
     if (!parent?.shim) continue;
     if (candidate.project === null) candidate.project = parent.project;
     candidate.process.model ??= parent.process.model;
+    if (!candidate.process.effort && parent.process.effort) candidate.process.effort = parent.process.effort;
     if (parent.process.mode === "exec") candidate.process.mode = "exec";
     candidates.delete(candidate.parentPid);
   }

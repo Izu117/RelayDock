@@ -58,7 +58,7 @@ function execRollout(w, id, { originator = "codex_exec", source = "exec", thread
     add(at, ...records) { appendFileSync(file, records.map((r) => line({ timestamp: iso(at), ...r })).join("")); utimesSync(file, new Date(at), new Date(at)); },
   };
 }
-const context = (model, cwd = ROOT) => ({ type: "turn_context", payload: { cwd, model, effort: "high", user_instructions: SECRET } });
+const context = (model, cwd = ROOT, effort) => ({ type: "turn_context", payload: { cwd, model, effort, user_instructions: SECRET } });
 const started = (turn) => ({ type: "event_msg", payload: { type: "task_started", turn_id: turn } });
 const complete = (turn) => ({ type: "event_msg", payload: { type: "task_complete", turn_id: turn, last_agent_message: SECRET } });
 const aborted = (turn) => ({ type: "event_msg", payload: { type: "turn_aborted", turn_id: turn, reason: SECRET } });
@@ -396,7 +396,7 @@ test("parallel Codex slots skip registry ids and stay within the extra lane cap"
   const collision = "codex-slot-2";
   const registry = parseOfficeAgents(JSON.stringify({ agents: [{ id: collision, name: "External CLI", commandMatch: ["external-cli"] }] }));
   const external = processInfo(collision, "cli");
-  const codex = Array.from({ length: 10 }, (_, i) => ({ ...processInfo("codex", "exec"), pid: 100 + i, startedAtMs: T + i }));
+  const codex = Array.from({ length: 14 }, (_, i) => ({ ...processInfo("codex", "exec"), pid: 100 + i, startedAtMs: T + i }));
   const roles = () => w.poll(T + 1000, { processSensor, agents: () => registry }).projects.p0.roles;
 
   processSensor.set({ byProject: forProject({ codex: codex.slice(0, 2), extras: [external] }) });
@@ -408,7 +408,7 @@ test("parallel Codex slots skip registry ids and stay within the extra lane cap"
   const capped = roles();
   assert.equal(capped.codex.startedAt, iso(T));
   assert.deepEqual(capped.extras.map(({ id, startedAt }) => [id, startedAt]),
-    Array.from({ length: 8 }, (_, i) => [`codex-slot-${i + 3}`, iso(T + i + 1)]));
+    Array.from({ length: 12 }, (_, i) => [`codex-slot-${i + 3}`, iso(T + i + 1)]));
 });
 
 test("process-only Codex and registry agents start immediately, and keep their recent state after exit", (t) => {
@@ -682,10 +682,10 @@ test("default and explicit model completions settle Neon at launch unless a newe
     const newer = execRollout(w, EXEC2);
     const antigravity = neonLaunch(command, T + 3000);
     const live = (now) => w.poll(now, { antigravity }).projects.p0.roles.neon.dispatch.live;
-    session.add(T + 2000, ...(model ? [context(model)] : []), started("before"), complete("before"));
+    session.add(T + 2000, ...(model ? [context(model, ROOT, "high")] : []), started("before"), complete("before"));
     execRollout(w, "0a1b2c3d-0000-4000-8000-0000000000e3").add(T + 3500, context("gpt-6.2-astra"), started("other"), complete("other"));
     assert.equal(live(T + 3600), true, "older and nonmatching completions leave the dispatch live");
-    newer.add(T + 4000, context(model), started("newer"));
+    newer.add(T + 4000, context(model, ROOT, model ? "high" : undefined), started("newer"));
     session.add(T + 3000, started("current"), complete("current"));
     assert.equal(live(T + 5500), true, "a newer matching rollout is still open");
     newer.add(T + 5000, complete("newer"));

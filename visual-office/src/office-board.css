@@ -174,9 +174,10 @@ body.office-board {
 .board-lane-chip { display:inline-flex; flex-wrap:wrap; align-items:center; gap:3px 7px; min-width:0; max-width:100%; overflow-wrap:anywhere; padding:2px 8px; border:1px solid var(--line); border-radius:5px; background:var(--surface); font-size:12.5px; }
 .board-lane-chip[data-watchdog="true"] { border-color:var(--warn-rule); }
 .board-lane-activity { color:var(--quiet); }
+.board-lane-detail { font-variant-numeric:tabular-nums; font-weight:600; }
 .board-lane-timer { font-variant-numeric:tabular-nums; }
 .board-lane-chip[data-watchdog="true"] .board-lane-timer { color:var(--amber); font-weight:650; }
-.board-lane-activity[hidden], .board-lane-timer[hidden], .board-live-timer[hidden] { display:none; }
+.board-lane-detail[hidden], .board-lane-activity[hidden],.board-lane-timer[hidden], .board-live-timer[hidden] { display:none; }
 /* Watchdog rail: a 2px share of the five-minute threshold, scaled rather than resized. */
 .board-live-rail { position:absolute; left:0; right:0; bottom:0; height:2px; background:var(--line-live); }
 .board-live-rail > span { display:block; height:100%; background:var(--green); transform:scaleX(var(--rail-pct, 0)); transform-origin:left; }

@@ -5,6 +5,7 @@ import { closeSync, fstatSync, openSync, readSync, readdirSync, statSync } from 
 import { homedir } from "node:os";
 import { join, posix, win32 } from "node:path";
 import { ACTIVITY_LABELS, isCoreCodexModel, modelLane } from "./codex-activity.mjs";
+import { cleanEffort, codexConfigEffort, effortName } from "./provider-adapters.mjs";
 import { cleanModel } from "./src/model-name.mjs";
 import { parseIsoTimestamp } from "./src/telemetry-time.mjs";
 
@@ -40,7 +41,6 @@ const AGY_VALUE_FLAGS = new Set([
 ]);
 const LANE_TEXT = /^[\p{L}\p{N}][\p{L}\p{N} ._·+()-]*$/u;
 const EXTRA_ID = /^[a-z0-9][a-z0-9-]{1,39}$/;
-const SECRET_PART = /^(?:(?:AKIA|ASIA|AIDA|AROA)[A-Z0-9]{12,}|(?:sk|pk|rk|gh[pousr]|xox[abprs]|akia)[_-].*)$/i;
 const OVERSIZED_FIELDS = new Set(["type", "created_at", "model"]);
 // Codex options that take a value, so the value is never mistaken for the subcommand.
 const CODEX_VALUE_FLAGS = new Set(["-c", "--config", "-m", "--model", "-p", "--profile", "-s", "--sandbox", "-a", "--ask-for-approval", "-i", "--image"]);
@@ -52,8 +52,6 @@ export const isCoreAntigravityModel = (model) =>
 export function cleanGeminiModel(value) {
   const model = cleanModel(value);
   if (!model || !GEMINI_MODEL.test(model)) return null;
-  if (model.split(/[-_.]+/).some((part) => SECRET_PART.test(part))) return null;
-  if (/(?:^|[-_.])(?:sk|pk|rk|gh[pousr]|xox[abprs]|akia)[-_][a-z0-9]/i.test(model)) return null;
   return model.toLowerCase();
 }
 
@@ -62,13 +60,6 @@ function plannerModel(value) {
   if (!model) return null;
   if (/^(?:antigravity-)?neon$/i.test(model)) return model.toLowerCase();
   return isCoreAntigravityModel(model) ? cleanGeminiModel(model) : antigravityModelLane(model)?.model ?? null;
-}
-
-function formatEffort(tier) {
-  const lower = tier.toLowerCase();
-  if (lower === "xhigh") return "XHigh";
-  if (lower === "xlow") return "XLow";
-  return lower[0].toUpperCase() + lower.slice(1);
 }
 
 /**
@@ -82,13 +73,14 @@ export function antigravityModelLane(value) {
   const id = "model-" + slug;
   if (!EXTRA_ID.test(id)) return null;
   const named = /^gemini-(\d+(?:\.\d+)*)-([a-z]+)(?:-([a-z]+))?$/i.exec(model);
+  const effort = cleanEffort(named?.[3]);
   const word = named ? named[2][0].toUpperCase() + named[2].slice(1).toLowerCase() : null;
-  const tier = named?.[3] ? ` (${formatEffort(named[3])})` : "";
+  const tier = named?.[3] ? ` (${effortName(named[3])})` : "";
   const short = (word ?? model.replace(/^gemini-/i, "")).slice(0, 16);
   const name = (word ? `${word} ${named[1]}${tier}` : `Gemini · ${short}`).slice(0, 48);
   const label = `Dispatch ${short}`;
   if (!LANE_TEXT.test(short) || !LANE_TEXT.test(name) || !LANE_TEXT.test(label.slice(9))) return null;
-  return { id, name, short, role: "Dynamic model", provider: "antigravity", model, label };
+  return { id, name, short, role: "Dynamic model", provider: "antigravity", model, label, ...(effort ? { effort } : {}) };
 }
 
 /** Normalize Windows and POSIX paths with their own separators and casing rules. */
@@ -284,21 +276,28 @@ function dispatchOf(list, agents = [], roots) {
   let dir = null;
   let subcommand = null;
   let model;
+  let effort;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg === "-C" || arg === "--cd") { dir = args[++i] ?? null; continue; }
     if (arg.startsWith("--cd=")) { dir = arg.slice(5); continue; }
     if (arg === "-m" || arg === "--model") { model = args[++i] ?? null; continue; }
     if (arg.startsWith("--model=")) { model = arg.slice(8); continue; }
+    if (arg === "-c" || arg === "--config" || arg.startsWith("--config=") || arg.startsWith("-c=")) {
+      const config = arg.includes("=") ? arg.slice(arg.indexOf("=") + 1) : args[++i];
+      effort = codexConfigEffort(config) ?? effort;
+      continue;
+    }
     if (CODEX_VALUE_FLAGS.has(arg)) { i += 1; continue; }
     if (arg.startsWith("-") || subcommand) continue;
     subcommand = arg;
     if (arg !== "exec" && arg !== "e") return null;
   }
   if (!subcommand) return null;
-  const lane = model && !isCoreCodexModel(model) ? modelLane(model) : null;
+  const lane = model && !isCoreCodexModel(model) ? modelLane(model, effort) : null;
   if (!lane) return { target: "codex", dir, unidentifiedModel: model !== undefined && (!model || !isCoreCodexModel(model)) };
-  return { target: lane.id, label: lane.label, dir, agent: { id: lane.id, name: lane.name, short: lane.short, role: lane.role, model: lane.model } };
+  return { target: lane.id, label: lane.label, dir, agent: { id: lane.id, name: lane.name, short: lane.short, role: lane.role, model: lane.model,
+    ...(lane.effort ? { effort: lane.effort } : {}) } };
 }
 
 export function simpleCommandDispatch(segment) {
@@ -630,6 +629,7 @@ function collect(state, { roots, now = Date.now(), activeMs = DEFAULT_ACTIVE_MS,
   const activeStarts = new Map();
   const dispatches = new Map();
   const neonLast = new Map();
+  const neonWorkers = new Map();
   const models = new Map();
   for (const { file, mtime, size, identity } of current) {
     // A transcript is parsed again only when its (mtime, size) or the watched roots change.
@@ -662,16 +662,18 @@ function collect(state, { roots, now = Date.now(), activeMs = DEFAULT_ACTIVE_MS,
         if (lane) {
           if (!models.has(key)) models.set(key, new Map());
           const lanes = models.get(key);
-          const entry = lanes.get(lane.id) ?? { lane, active: false, last: 0, start: 0, activity: ACTIVITY_LABELS.other };
+          const entry = lanes.get(lane.id) ?? { lane, active: false, last: 0, start: 0, files: new Set(), activity: ACTIVITY_LABELS.other };
           if (!lanes.has(lane.id) || last > entry.last) entry.activity = activity ?? ACTIVITY_LABELS.other;
           entry.last = Math.max(entry.last, last);
           entry.active ||= active;
+          if (active) entry.files.add(file);
           if (active && start > 0 && start <= last) entry.start = Math.min(entry.start || start, start);
           lanes.set(lane.id, entry);
           continue;
         }
         const dispatch = Object.hasOwn(parsed.dispatches, key) ? parsed.dispatches[key] : null;
         if (dispatch && (!dispatches.has(key) || dispatch.at > dispatches.get(key).at)) dispatches.set(key, dispatch);
+        if (active) neonWorkers.set(key, (neonWorkers.get(key) ?? 0) + 1);
         if (neonLast.has(key) && last <= neonLast.get(key)) continue;
         neonLast.set(key, last);
         result.projects[key] = {
@@ -684,9 +686,14 @@ function collect(state, { roots, now = Date.now(), activeMs = DEFAULT_ACTIVE_MS,
       }
     }
   }
+  for (const [key, workers] of neonWorkers) {
+    if (workers > 1) result.projects[key].workers = workers;
+  }
   if (models.size) result.models = Object.fromEntries([...models].map(([key, lanes]) => [key,
-    [...lanes.values()].map(({ lane: { id, name, short, role, provider, model }, active, last, start, activity }) => ({
+    [...lanes.values()].map(({ lane: { id, name, short, role, provider, model, effort }, active, last, start, activity, files }) => ({
       id, name, short, role, provider, model, active, activity,
+      ...(effort ? { effort } : {}),
+      ...(files.size > 1 ? { workers: files.size } : {}),
       ...(last > 0 ? { lastActivity: new Date(last).toISOString() } : {}),
       ...(start > 0 ? { startedAt: new Date(start).toISOString() } : {}),
     })),

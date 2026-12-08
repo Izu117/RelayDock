@@ -506,9 +506,13 @@ test("antigravityModelLane and agy -p dispatch handle dynamic Hydrogen models sa
     role: "Dynamic model",
     provider: "antigravity",
     model: "gemini-4-hydrogen-xhigh",
+    effort: "xhigh",
     label: "Dispatch Hydrogen",
   });
-  assert.deepEqual(antigravityModelLane("gemini-4-hydrogen-high")?.name, "Hydrogen 4 (High)");
+  for (const tier of ["xlow", "low", "medium", "high", "xhigh", "max"]) {
+    assert.equal(antigravityModelLane(`GEMINI-4-HYDROGEN-TIERED-${tier.toUpperCase()}`)?.effort, tier);
+  }
+  assert.equal(antigravityModelLane("gemini-4-hydrogen-invalid")?.effort, undefined);
   for (const bad of ["", null, "gpt-6.2-astra", "gemini-4-sk-secret123", "gemini-4-AKIAIOSFODNN7EXAMPLE", "gemini-4-aaaaaaa1-abcd-1234-abcd-100000000000"]) {
     assert.equal(antigravityModelLane(bad), null, String(bad));
   }
@@ -601,13 +605,13 @@ test("Antigravity merges Hydrogen runs by lane and project independently of Neon
   conversation(root, "hydrogen-xhigh", [touch(-1500, Epsilon, "view_file", "gemini-4-hydrogen-tiered-xhigh")], NOW - 1500);
   conversation(root, "hydrogen-inactive", [touch(-240_000, Epsilon, "update_focus", "gemini-4-hydrogen-high")], NOW - 500);
   const result = read(root);
-  assert.deepEqual(result.projects, { epsilon: { active: true, lastActivity: at(NOW - 1000), startedAt: at(NOW - 1000), focus: "Coordinating" } });
-  assert.deepEqual(result.models.epsilon.map(({ id, active, startedAt, lastActivity, activity }) => [id, active, startedAt, lastActivity, activity]), [
-    ["model-gemini-4-hydrogen-high", true, at(NOW - 8000), at(NOW - 2000), "Editing code"],
-    ["model-gemini-4-hydrogen-xhigh", true, at(NOW - 1500), at(NOW - 1500), "Reading code"],
+  assert.deepEqual(result.projects, { epsilon: { active: true, lastActivity: at(NOW - 1000), startedAt: at(NOW - 1000), focus: "Coordinating", workers: 2 } });
+  assert.deepEqual(result.models.epsilon.map(({ id, active, startedAt, lastActivity, activity, workers }) => [id, active, startedAt, lastActivity, activity, workers]), [
+    ["model-gemini-4-hydrogen-high", true, at(NOW - 8000), at(NOW - 2000), "Editing code", 2],
+    ["model-gemini-4-hydrogen-xhigh", true, at(NOW - 1500), at(NOW - 1500), "Reading code", undefined],
   ]);
   assert.deepEqual(result.models.alpha, [{ id: "model-gemini-4-hydrogen-high", name: "Hydrogen 4 (High)", short: "Hydrogen",
-    role: "Dynamic model", provider: "antigravity", model: "gemini-4-hydrogen-high", active: true,
+    role: "Dynamic model", provider: "antigravity", model: "gemini-4-hydrogen-high", effort: "high", active: true,
     startedAt: at(NOW - 7000), lastActivity: at(NOW - 7000), activity: "Editing code" }]);
   assert.doesNotMatch(JSON.stringify(result), /PROMPT_SENTINEL|THINKING_SENTINEL|Projects|tiered/);
 });
@@ -654,7 +658,8 @@ test("a newer Claude planner record cannot contribute to Neon activity", (t) => 
 
   conversation(root, "neon", [neon], neonAt);
   conversation(root, "claude", [planner(neonAt - 1000, [run("npm test", { Cwd: Epsilon })]), claude], claudeAt);
-  assert.deepEqual(read(root), expected, "a later Claude write cannot move an older Neon touch ahead of a newer one");
+  assert.deepEqual(read(root), { projects: { epsilon: { ...expected.projects.epsilon, workers: 2 } } },
+    "a later Claude write cannot move an older Neon touch ahead of a newer one");
 });
 
 test("only a recognized top-level planner model can update a conversation's identity", (t) => {

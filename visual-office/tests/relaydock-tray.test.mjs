@@ -12,7 +12,7 @@ const skip = process.platform !== "win32" ? "WinForms requires Windows"
   : !existsSync(buildScript) ? "The staged Vite lab does not include the desktop tray sources" : false;
 
 const checks = [
-  "snapshot", "catalog-replacement", "lanes", "alerts", "tooltip", "icons", "state", "server-identity", "transport", "stale-20s",
+  "snapshot", "catalog-replacement", "lanes", "parallel-workers", "hud-agent-labels", "alerts", "tooltip", "icons", "state", "server-identity", "transport", "stale-20s",
   "repo-arguments", "launcher-logs", "teardown", "browser-guard", "tray-palette", "mini-hud",
   "app-registry", "app-job", "metrics", "glass-popup",
 ];

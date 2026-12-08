@@ -43,12 +43,13 @@ export type Desk = {
  * Antigravity home exists but could not be fully read, so a quiet Neon is unverified.
  */
 /** `target` is "claude", "codex" or a dynamic lane id (EXTRA_ID); a dynamic label is "Dispatch <lane name>". */
-export type NeonRole = { active: boolean; lastActivityAt?: number; startedAt?: number; focus?: string; dispatch?: { target: string; label: string; live: boolean; launchedAt?: number }; partial?: true };
+export type NeonRole = { active: boolean; workers?: number; lastActivityAt?: number; startedAt?: number; focus?: string; dispatch?: { target: string; label: string; live: boolean; launchedAt?: number }; partial?: true };
 /** `activity` is one of WORKER_ACTIVITIES; `startedAt` (epoch ms) is when the current run began; `model` an allowlisted model name. All optional. */
-export type WorkerRole = { active: boolean; workers: number; lastActivityAt?: number; activity?: string; startedAt?: number; model?: string };
+export type WorkerRole = { active: boolean; workers?: number; claudeWorkers?: number; effort?: string; lastActivityAt?: number; activity?: string; startedAt?: number; model?: string };
 /** A dynamic agent lane on one project. */
-export type ExtraRole = { id: string; name: string; short: string; role: string; active: boolean; model?: string; activity?: string; startedAt?: number; lastActivityAt?: number };
-export type Roles = { neon: NeonRole; claude: WorkerRole; codex: WorkerRole; extras?: ExtraRole[] };
+export type ExtraRole = { id: string; name: string; short: string; role: string; active: boolean; provider?: Lane["provider"]; workers?: number; effort?: string; model?: string; activity?: string; startedAt?: number; lastActivityAt?: number };
+type CoreWorkerRole = WorkerRole & { workers: number };
+export type Roles = { neon: NeonRole; claude: CoreWorkerRole; codex: CoreWorkerRole; extras?: ExtraRole[] };
 export type Lane = {
   id: string;
   kind: "core" | "parallel" | "model" | "external" | "ide";
@@ -59,6 +60,8 @@ export type Lane = {
   status: "running" | "recent" | "quiet" | "unknown";
   active: boolean;
   workers?: number;
+  claudeWorkers?: number;
+  effort?: string;
   model?: string;
   activity?: string;
   startedAt?: number;
@@ -79,7 +82,7 @@ export const EXTRA_ID = /^[a-z0-9][a-z0-9-]{1,39}$/;
 const PROTOTYPE_KEYS = new Set(["constructor", "__proto__", "prototype", "toString", "valueOf", "hasOwnProperty"]);
 // Lane names and roles: letters, digits, spaces and a few marks; never a path, markup or command syntax.
 const LANE_TEXT = /^[\p{L}\p{N}][\p{L}\p{N} ._·+()-]*$/u;
-const MAX_EXTRAS = 8;
+const MAX_EXTRAS = 12;
 /** Credential-shaped text never becomes a label: key ids, secret prefixes, UUIDs and long hex tokens. */
 const SECRET_SHAPES: readonly RegExp[] = [
   /^(?:AKIA|ASIA|AIDA|AROA)[A-Z0-9]{12,}$/i,
@@ -106,6 +109,15 @@ const optionalModel = (value: unknown): { model?: string } => {
   const model = cleanModel(value);
   return model ? { model } : {};
 };
+const optionalEffort = (value: unknown): { effort?: string } => {
+  const effort = typeof value === "string" ? value.toLowerCase() : "";
+  return /^(?:xlow|low|medium|high|xhigh|max)$/u.test(effort) && effort.trim() === effort ? { effort } : {};
+};
+const validWorkers = (value: unknown, min = 1): value is number =>
+  typeof value === "number" && Number.isInteger(value) && value >= min && value <= MAX_ROLE_WORKERS;
+const optionalWorkers = (workers: unknown, min = 1): { workers?: number } => validWorkers(workers, min) ? { workers } : {};
+const optionalClaudeWorkers = (value: unknown): { claudeWorkers?: number } =>
+  validWorkers(value, 0) ? { claudeWorkers: value } : {};
 
 /** Optional fields added later: a malformed value is dropped on its own and never invalidates its role. */
 const optionalTime = (value: unknown): { startedAt?: number } => {
@@ -123,14 +135,15 @@ const roleTime = (value: unknown): number | null | undefined => {
   const ms = parseIsoTimestamp(value);
   return Number.isFinite(ms) ? ms : undefined;
 };
-function workerRole(value: unknown): WorkerRole | null {
+function workerRole(value: unknown, claude = false): CoreWorkerRole | null {
   const v = value as Record<string, unknown> | null;
   if (!v || typeof v !== "object" || typeof v.active !== "boolean") return null;
-  if (!Number.isInteger(v.workers) || (v.workers as number) < 0 || (v.workers as number) > MAX_ROLE_WORKERS) return null;
+  if (v.workers !== undefined && !validWorkers(v.workers, 0)) return null;
   const last = roleTime(v.lastActivity);
   if (last === undefined) return null;
-  return { active: v.active, workers: v.workers as number, ...(last !== null ? { lastActivityAt: last } : {}), ...optionalActivity(v.activity), ...optionalTime(v.startedAt),
-    ...optionalModel(v.model) };
+  return { active: v.active, workers: v.workers ?? 0,
+    ...(last !== null ? { lastActivityAt: last } : {}), ...optionalActivity(v.activity), ...optionalTime(v.startedAt),
+    ...optionalModel(v.model), ...optionalEffort(v.effort), ...(claude ? optionalClaudeWorkers(v.claudeWorkers) : {}) };
 }
 /** One dynamic lane; null when any required field is malformed. Optional fields are dropped on their own. */
 function extraRole(value: unknown): ExtraRole | null {
@@ -141,7 +154,10 @@ function extraRole(value: unknown): ExtraRole | null {
   const cursor = v.id === "cursor";
   if (cursor && (name !== "Cursor · Agent" || short !== "Cursor" || role !== "IDE Agent")) return null;
   const last = roleTime(v.lastActivity);
+  const provider = v.provider as Lane["provider"];
   return { id: v.id, name, short, role, active: v.active, ...(!cursor ? optionalModel(v.model) : {}), ...optionalActivity(v.activity),
+    ...(role === "Dynamic model" && v.id.startsWith("model-") && MODEL_PROVIDERS.has(provider) ? { provider } : {}),
+    ...optionalWorkers(v.workers), ...optionalEffort(v.effort),
     ...(!cursor || v.active ? optionalTime(v.startedAt) : {}),
     ...(typeof last === "number" ? { lastActivityAt: last } : {}) };
 }
@@ -168,14 +184,14 @@ function neonRole(value: unknown): NeonRole | null {
     const launchedAt = roleTime(d.launchedAt);
     if (launchedAt !== undefined) dispatch = { target: d.target as string, label, live: d.live, ...(launchedAt !== null ? { launchedAt } : {}) };
   }
-  return { active: v.active, ...(last !== null ? { lastActivityAt: last } : {}), ...optionalTime(v.startedAt), ...(focus ? { focus } : {}), ...(dispatch ? { dispatch } : {}),
+  return { active: v.active, ...optionalWorkers(v.workers), ...(last !== null ? { lastActivityAt: last } : {}), ...optionalTime(v.startedAt), ...(focus ? { focus } : {}), ...(dispatch ? { dispatch } : {}),
     ...(v.partial === true ? { partial: true as const } : {}) };
 }
 /** Only what the flow map shows. Malformed roles are dropped on their own and never invalidate the snapshot. */
 function roles(value: unknown): Roles | null {
   const v = value as Record<string, unknown> | null;
   if (!v || typeof v !== "object" || Array.isArray(v)) return null;
-  const neon = neonRole(v.neon), claude = workerRole(v.claude), codex = workerRole(v.codex);
+  const neon = neonRole(v.neon), claude = workerRole(v.claude, true), codex = workerRole(v.codex);
   if (!neon || !claude || !codex) return null;
   const extras = extraRoles(v.extras);
   return { neon, claude, codex, ...(extras.length ? { extras } : {}) };
@@ -192,7 +208,7 @@ const DYNAMIC_LANES = {
   external: { provider: "external", role: "External agent" },
   ide: { provider: "cursor", role: "IDE Agent" },
 } as const;
-const MODEL_PROVIDERS = new Set<Lane["provider"]>(["codex", "antigravity"]);
+const MODEL_PROVIDERS = new Set<Lane["provider"]>(["codex", "antigravity", "claude", "cursor"]);
 const LANE_STATUSES: readonly Lane["status"][] = ["running", "recent", "quiet", "unknown"];
 
 function laneRecord(value: unknown): Record<string, unknown> | null {
@@ -240,6 +256,7 @@ function canonicalLane(value: unknown): Lane | null {
     : v.provider === expected.provider);
   if (!expected || !providerValid || nfc(v.role) !== expected.role || !LANE_STATUSES.includes(status) || (status === "running") !== active) return null;
   if ((kind === "model") !== id.startsWith("model-") || (kind === "parallel" && !id.startsWith("codex-slot-"))) return null;
+  if (kind === "model" && v.provider === "claude" && !id.startsWith("model-claude-")) return null;
   const name = laneText(nfc(v.name), 48), short = laneText(nfc(v.short), 16);
   if (!name || !short) return null;
   if ((kind === "ide") !== (id === "cursor") || (kind === "ide" &&
@@ -251,7 +268,8 @@ function canonicalLane(value: unknown): Lane | null {
   const dispatch = id === "neon" ? canonicalDispatch(v.dispatch) : undefined;
   const provider = (kind === "model" ? v.provider : expected.provider) as Lane["provider"];
   return { id, kind, provider, name, short, role: expected.role, status, active,
-    ...((id === "claude" || id === "codex") && typeof workers === "number" && Number.isInteger(workers) && workers >= 0 && workers <= MAX_ROLE_WORKERS ? { workers } : {}),
+    ...optionalWorkers(workers, id === "claude" || id === "codex" ? 0 : 1),
+    ...(id === "claude" ? optionalClaudeWorkers(v.claudeWorkers) : {}), ...optionalEffort(v.effort),
     ...(kind !== "ide" ? optionalModel(v.model) : {}),
     ...(activity && (WORKER_ACTIVITIES.includes(activity) || (kind !== "ide" && NEON_FOCUS.includes(activity))) ? { activity } : {}),
     ...(active ? optionalTime(v.startedAt) : {}), ...(typeof last === "number" ? { lastActivityAt: last } : {}),
@@ -290,18 +308,22 @@ export function deskRoles(desk: Desk | undefined): Roles | undefined {
   const timing = ({ startedAt, lastActivityAt }: Lane) => ({
     ...(startedAt !== undefined ? { startedAt } : {}), ...(lastActivityAt !== undefined ? { lastActivityAt } : {}),
   });
-  const labelled = ({ activity, model }: Lane) => ({ ...(activity && WORKER_ACTIVITIES.includes(activity) ? { activity } : {}), ...(model ? { model } : {}) });
-  const worker = (id: "claude" | "codex"): WorkerRole => {
+  const labelled = ({ activity, model, effort }: Lane) => ({
+    ...(activity && WORKER_ACTIVITIES.includes(activity) ? { activity } : {}), ...(model ? { model } : {}), ...(effort ? { effort } : {}),
+  });
+  const worker = (id: "claude" | "codex"): CoreWorkerRole => {
     const lane = lanes.find((item) => item.id === id);
-    return lane ? { active: lane.active, workers: lane.workers ?? 0, ...timing(lane), ...labelled(lane) } : legacy?.[id] ?? { active: false, workers: 0 };
+    return lane ? { active: lane.active, workers: lane.workers ?? 0, ...timing(lane), ...labelled(lane),
+      ...optionalClaudeWorkers(lane.claudeWorkers) } : legacy?.[id] ?? { active: false, workers: 0 };
   };
   const lane = lanes.find((item) => item.id === "neon");
-  const neon: NeonRole = lane ? { active: lane.active, ...timing(lane), ...(lane.activity && NEON_FOCUS.includes(lane.activity) ? { focus: lane.activity } : {}),
+  const neon: NeonRole = lane ? { active: lane.active, ...optionalWorkers(lane.workers), ...timing(lane), ...(lane.activity && NEON_FOCUS.includes(lane.activity) ? { focus: lane.activity } : {}),
     ...(lane.dispatch ? { dispatch: lane.dispatch } : {}), ...(lane.partial ? { partial: true as const } : {}) }
     : legacy?.neon ?? { active: false, partial: true };
   const canonical = lanes.filter((item) => item.kind !== "core").map((item): ExtraRole => ({
     id: item.id, name: item.name, short: item.short, role: legacy?.extras?.find((extra) => extra.id === item.id)?.role ?? item.role,
-    active: item.active, ...timing(item), ...labelled(item),
+    active: item.active, ...optionalWorkers(item.workers), ...timing(item), ...labelled(item),
+    ...(item.kind === "model" ? { provider: item.provider } : {}),
   }));
   const fallback = (legacy?.extras ?? []).filter((extra) => !canonical.some((item) => item.id === extra.id));
   const extras = [...canonical, ...fallback].slice(0, MAX_EXTRAS);

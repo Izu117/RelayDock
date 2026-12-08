@@ -53,22 +53,23 @@ function fixture(setup, now) {
         ledger: createDelegationLedger(), runStarts: new Map(), sharedBrain: null, brainHygiene: null,
         ...options, ...(world.createDiscovery ? { discover: world.createDiscovery() } : {}) };
     },
-    claude(cwd, at, { model = SONNET, complete = false, history = 0, tools, timestamp = iso(at) } = {}) {
+    claude(cwd, at, { model = SONNET, effort, complete = false, history = 0, tools, timestamp = iso(at) } = {}) {
       const file = join(claudeDir(claudeHome, cwd), `${idFor(++sequence)}.jsonl`);
       const prior = Array.from({ length: history }, (_, i) => ({ type: "user", timestamp: iso(at - history * 10 + i * 10),
         message: { content: [{ type: "text", text: DETAIL }] } }));
       const content = complete ? [{ type: "text", text: PRIVATE }] : tools ?? [{ type: "tool_use", id: "tool-read", name: "Read", input: { file_path: SENTINELS[1] } }];
-      recordFile("claude", file, at, [...prior, { type: "assistant", timestamp,
+      recordFile("claude", file, at, [...prior, { type: "assistant", timestamp, effort,
         message: { model, stop_reason: complete ? "end_turn" : "tool_use", content } }]);
+      return file;
     },
-    codex(cwd, at, { model, end, history = 0 } = {}) {
+    codex(cwd, at, { model, effort, end, history = 0 } = {}) {
       const id = idFor(++sequence);
       const day = new Date(at);
       const file = join(codexHome, "sessions", String(day.getFullYear()), String(day.getMonth() + 1).padStart(2, "0"),
         String(day.getDate()).padStart(2, "0"), `rollout-fixture-${id}.jsonl`);
       const rows = [
         { timestamp: iso(at), type: "session_meta", payload: { id, cwd, originator: "codex_exec", source: "exec", instructions: PRIVATE } },
-        { timestamp: iso(at), type: "turn_context", payload: { cwd, model, effort: "high", user_instructions: PRIVATE } },
+        { timestamp: iso(at), type: "turn_context", payload: { cwd, model, effort, user_instructions: PRIVATE } },
         { timestamp: iso(at), type: "event_msg", payload: { type: "task_started", turn_id: id } },
         ...Array.from({ length: history }, () => ({ timestamp: iso(at), type: "response_item", payload: { type: "function_call_output", output: DETAIL } })),
         { timestamp: iso(at), type: "response_item", payload: { type: "function_call", name: "shell_command", arguments: JSON.stringify({ command: PRIVATE }) } },
@@ -76,12 +77,12 @@ function fixture(setup, now) {
       if (end !== undefined) rows.push({ timestamp: iso(end), type: "event_msg", payload: { type: "task_complete", turn_id: id, last_agent_message: PRIVATE } });
       recordFile("codex", file, end ?? at, rows);
     },
-    neon(cwd, at, { command, history = 0, timestamp = iso(at) } = {}) {
+    neon(cwd, at, { command, model, history = 0, timestamp = iso(at) } = {}) {
       const file = join(neonHome, "brain", `conversation-${++sequence}`, ".system_generated", "logs", "transcript.jsonl");
       const prior = Array.from({ length: history }, (_, i) => ({ type: "USER_INPUT", created_at: iso(at - history * 10 + i * 10), text: DETAIL }));
       const call = command ? { name: "run_command", args: { Cwd: cwd, CommandLine: command, Blocking: false } }
         : { name: "task_boundary", args: { Cwd: cwd, TaskName: PRIVATE } };
-      recordFile("neon", file, at, [...prior, { type: "PLANNER_RESPONSE", created_at: timestamp, tool_calls: [call], text: PRIVATE }]);
+      recordFile("neon", file, at, [...prior, { type: "PLANNER_RESPONSE", created_at: timestamp, model, tool_calls: [call], text: PRIVATE }]);
     },
     registry: (agents) => write(registry, JSON.stringify({ agents })),
     failClaude: (cwd) => write(claudeDir(claudeHome, cwd), "file in place of a transcript directory"),
@@ -127,11 +128,51 @@ export function multiProvider(now = FIXTURE_NOW) {
 
 export function parallelLanes(now = FIXTURE_NOW) {
   return fixture((w) => {
-    const ids = ["zeta", "alpha", "theta", "beta", "gamma", "delta", "epsilon"];
+    const ids = ["zeta", "alpha", "theta", "beta", "gamma", "delta", "epsilon", "zeta-a", "zeta-b", "zeta-c", "zeta-d", "zeta-e"];
     w.registry(ids.map((id) => cli(id)));
     w.claude(ROOT, now - 2000, { tools: ids.map(launch) });
     for (let index = 0; index < 3; index++) w.codex(ROOT, now - 5000 + index * 1000);
     w.codex(ROOT, now - 1700, { model: "gpt-6.2-astra", end: now - 1000 });
+  }, now);
+}
+
+export function multiEffortWorkers(now = FIXTURE_NOW) {
+  return fixture((w) => {
+    const roots = new Map(["alpha", "beta", "gamma", "delta"].map((id) => [id, `G:\\Synthetic\\${id}`]));
+    w.options.roots = roots;
+    const [alpha, beta, gamma, delta] = roots.values();
+    const hydrogen = "gemini-4-hydrogen-high";
+    for (let i = 0; i < 5; i++) w.neon(alpha, now - 400 - i, { model: hydrogen });
+    w.neon(alpha, now - 180_000, { model: hydrogen, timestamp: iso(now - 180_000) });
+    w.neon(beta, now - 750, { model: hydrogen });
+    w.neon(alpha, now - 900);
+    w.neon(alpha, now - 800, { command: "codex exec -m gpt-6.2-sol --config model_reasoning_effort=HIGH fixture" });
+
+    for (const [cwd, model, effort, at] of [
+      [alpha, "gpt-6.2-sol", "HIGH", 800],
+      [alpha, "gpt-6.2-sol", "high", 1000],
+      [alpha, "gpt-6.2-sol", "high", 1050],
+      [alpha, "gpt-6.2-sol", "medium", 1100],
+      [alpha, "gpt-6-luna", "high", 1200],
+      [alpha, "gpt-6-luna", "max", 1300],
+      [alpha, "gpt-6.2-astra", "invalid-effort", 1400],
+      [beta, "gpt-6.2-sol", "medium", 1500],
+      [gamma, "gpt-6-luna", "max", 1600],
+      [delta, "gpt-6.2-astra", "medium", 1700],
+      [delta, "gpt-6.2-astra", "medium", 1800],
+    ]) w.codex(cwd, now - at, { model, effort });
+    w.codex(alpha, now - 10_000, { model: "gpt-6.2-sol", effort: "high", end: now - 9000 });
+
+    w.registry([cli("deepseek", "DeepSeek")]);
+    const deepseek = (id) => ({ ...launch("deepseek"), id });
+    w.claude(alpha, now - 300, { effort: "HIGH", tools: [deepseek("launch-one"), deepseek("launch-two")] });
+    w.claude(alpha, now - 4000, { effort: "high" });
+    w.claude(alpha, now - 5000, { model: OPUS, effort: "low" });
+    w.claude(alpha, now - 8000, { model: OPUS, effort: "low" });
+    w.claude(alpha, now - 6000, { model: OPUS, effort: "medium" });
+    w.claude(beta, now - 1000, { model: OPUS, effort: "low" });
+    w.claude(gamma, now - 1000, { model: OPUS, effort: "medium" });
+    w.claude(delta, now - 1000, { effort: "high" });
   }, now);
 }
 

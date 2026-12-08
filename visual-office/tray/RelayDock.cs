@@ -158,10 +158,12 @@ internal static class Json
 
 internal sealed class AgentRow
 {
-    internal readonly string Key, Project, Label, Focus, Role;
+    internal readonly string Key, Project, Label, Focus, Role, Effort;
     internal readonly DateTimeOffset? Started;
+    internal readonly int Workers;
 
-    internal AgentRow(string key, string project, string label, string focus, string role, DateTimeOffset? started)
+    internal AgentRow(string key, string project, string label, string focus, string role, DateTimeOffset? started,
+        int workers = 1, string effort = null)
     {
         Key = key;
         Project = project;
@@ -169,7 +171,12 @@ internal sealed class AgentRow
         Focus = focus;
         Role = role;
         Started = started;
+        Workers = Math.Max(1, Math.Min(workers, 999));
+        Effort = effort;
     }
+
+    internal string WorkerSuffix { get { return Workers > 1 ? " ×" + Workers : ""; } }
+    internal string DisplayLabel { get { return Label + WorkerSuffix; } }
 
     internal long Elapsed(DateTimeOffset now)
     {
@@ -178,13 +185,13 @@ internal sealed class AgentRow
 
     public override string ToString()
     {
-        return Project + " · " + Label + " · " + Focus;
+        return Project + " · " + DisplayLabel + " · " + Focus;
     }
 }
 
 internal sealed class Snapshot
 {
-    private const int MaxDynamicLanes = 8;
+    private const int MaxDynamicLanes = 12;
     private const int MaxCatalog = 12;
     private const int MaxCatalogName = 48;
     private static readonly Dictionary<string, string> ProjectNames = new Dictionary<string, string>(StringComparer.Ordinal)
@@ -196,6 +203,10 @@ internal sealed class Snapshot
     {
         "Coordinating", "Verifying", "Exploring", "Editing", "Working",
         "Reading code", "Editing code", "Running command", "Calling subagent", "Auditing"
+    };
+    private static readonly HashSet<string> EffortTiers = new HashSet<string>(StringComparer.Ordinal)
+    {
+        "xlow", "low", "medium", "high", "xhigh", "max"
     };
 
     // Catalog and registered agent names are display metadata. Reject path, URL, shell and token-shaped values.
@@ -314,7 +325,7 @@ internal sealed class Snapshot
             };
             var canonical = Json.Get(project, "lanes") as object[];
             var canonicalIds = new HashSet<string>(StringComparer.Ordinal);
-            int extraSlots = canonical == null ? int.MaxValue
+            int extraSlots = canonical == null ? MaxDynamicLanes
                 : MaxDynamicLanes - snapshot.AddCanonicalLanes(canonical, canonicalIds, lanes, laneNames, prefix, name);
             snapshot.AddLegacyLanes(Json.Map(Json.Get(project, "roles")), canonicalIds, extraSlots, lanes, laneNames, prefix, name);
 
@@ -372,7 +383,8 @@ internal sealed class Snapshot
                     validProvider = actualProvider == provider;
                     break;
                 case "parallel": provider = "codex"; role = "Parallel lane"; validProvider = actualProvider == provider; break;
-                case "model": role = "Dynamic model"; validProvider = actualProvider == "codex" || actualProvider == "antigravity"; break;
+                case "model": role = "Dynamic model"; validProvider = actualProvider == "codex" || actualProvider == "antigravity" ||
+                    (actualProvider == "claude" && id.StartsWith("model-claude-", StringComparison.Ordinal)) || actualProvider == "cursor"; break;
                 case "external": provider = "external"; role = "External agent"; validProvider = actualProvider == provider; break;
                 case "ide": provider = "cursor"; role = "IDE Agent"; validProvider = actualProvider == provider; break;
                 default: continue;
@@ -431,7 +443,8 @@ internal sealed class Snapshot
         Dictionary<string, object> data)
     {
         object workers = Json.Get(data, "workers");
-        if (!Equals(Json.Get(data, "active"), true) && (!(workers is int) || (int)workers <= 0)) return;
+        if (!Equals(Json.Get(data, "active"), true) && (role != "claude" && role != "codex" ||
+            !(workers is int) || (int)workers <= 0)) return;
         AddLane(lanes, prefix, project, role, label, data, Json.Date(data, "startedAt"), "focus", "activity");
     }
 
@@ -441,12 +454,18 @@ internal sealed class Snapshot
         string focus = NormalizeDisplay(Json.Text(data, first));
         if (!FocusLabels.Contains(focus)) focus = NormalizeDisplay(Json.Text(data, second));
         if (!FocusLabels.Contains(focus)) focus = "Working";
-        var row = new AgentRow(LanePrefix(prefix, role) + Stamp(started), project, label, focus, role, started);
+        object rawWorkers = Json.Get(data, "workers");
+        int workers = rawWorkers is int ? (int)rawWorkers : rawWorkers is long ? (int)Math.Min(999, Math.Max(1, (long)rawWorkers)) : 1;
+        string effort = Json.Text(data, "effort").ToLowerInvariant();
+        var row = new AgentRow(LanePrefix(prefix, role) + Stamp(started), project, label, focus, role, started,
+            workers, EffortTiers.Contains(effort) ? effort : null);
         lanes.Add(role, row);
         Agents.Add(row);
     }
 
     private static string LanePrefix(string prefix, string id) { return prefix + id + "\0"; }
+
+    internal int ActiveWorkers { get { return Agents.Sum(row => Math.Max(1, row.Workers)); } }
 
     internal bool IsUnverifiedLaneKey(string key)
     {
@@ -3921,7 +3940,7 @@ internal sealed class Popup : Form
         var view = AgentViewport(body);
         var summary = new Rectangle(body.X, body.Y, body.Width, view.Y - body.Y);
         string counts = displayed == null ? "— projects · — active · — gates" :
-            displayed.Projects + " projects · " + count + " active · " + displayed.Gates + " gates";
+            displayed.Projects + " projects · " + displayed.ActiveWorkers + " active · " + displayed.Gates + " gates";
         string notice = Running && stale && server.Notice.Length == 0 ? StaleNotice : server.Notice;
         if (notice.Length > 0 && summary.Width >= Scale(300))
         {
@@ -3967,7 +3986,7 @@ internal sealed class Popup : Form
         var inner = Inset(bounds, Scale(10), Scale(3));
         int timerWidth = Math.Min(Scale(68), inner.Width / 3), half = inner.Height / 2;
         long seconds = row.Elapsed(now);
-        DrawText(g, row.Project + " · " + row.Label, boldFont,
+        DrawText(g, row.Project + " · " + row.DisplayLabel, boldFont,
             new Rectangle(inner.X, inner.Y, inner.Width - timerWidth, half), Theme.Primary);
         DrawText(g, row.Focus, smallFont,
             new Rectangle(inner.X, inner.Y + half, inner.Width - timerWidth, inner.Height - half), Theme.Muted);
@@ -4175,7 +4194,7 @@ internal sealed class MiniHud : Form
 {
     internal const int MaxRows = 4;
     private const string BrandLabel = "RELAY";
-    private const int ConduitWidth = 44, AgentWidth = 86, RowHeight = 30;
+    private const int ConduitWidth = 44, AgentWidth = 190, RowHeight = 30;
     private const int WmMouseActivate = 0x0021, MaNoActivate = 3;
     private const int ExTopMost = 0x00000008, ExToolWindow = 0x00000080, ExNoActivate = 0x08000000;
     private const double RestOpacity = 0.94, DimmedOpacity = 0.58;
@@ -4326,12 +4345,18 @@ internal sealed class MiniHud : Form
 
     private static bool Overdue(AgentRow row, DateTimeOffset at) { return row.Role != "neon" && row.Elapsed(at) >= 300; }
 
-    private static string ShortLabel(AgentRow row)
+    internal static string FormatAgentLabel(AgentRow row, bool compact)
     {
         int separator = row.Label.IndexOf(" · ", StringComparison.Ordinal);
         string label = separator < 0 ? row.Label : row.Label.Substring(separator + 3);
-        // The timer follows the label, so the label is what gets shortened.
-        return label.Length <= 14 ? label : label.Substring(0, 13) + "…";
+        string suffix = row.WorkerSuffix;
+        int available = (compact ? 14 : 28) - suffix.Length;
+        if (label.Length > available && label.EndsWith(")", StringComparison.Ordinal))
+        {
+            int detail = label.LastIndexOf(" (", StringComparison.Ordinal);
+            if (detail > 0) label = label.Substring(0, detail);
+        }
+        return (label.Length <= available ? label : label.Substring(0, available - 1).TrimEnd() + "…") + suffix;
     }
 
     internal static string FormatPillSummary(ServerMode mode, TelemetryReading observed, DateTimeOffset at)
@@ -4342,14 +4367,14 @@ internal sealed class MiniHud : Form
         if (mode != ServerMode.Running) return "Unknown status";
 
         var snapshot = observed.Snapshot;
-        int count = snapshot == null ? 0 : snapshot.Agents.Count;
+        int count = snapshot == null ? 0 : snapshot.ActiveWorkers;
         if (observed.IsStale) return count > 0 ? count + " active · Stale >20s" : "Stale >20s";
         if (snapshot == null) return "Waiting for data…";
         if (count == 0) return "Running · 0 active";
 
         var lead = snapshot.Agents.Where(row => Overdue(row, at)).OrderByDescending(row => row.Elapsed(at)).FirstOrDefault()
             ?? snapshot.Agents.FirstOrDefault(row => row.Role != "neon") ?? snapshot.Agents[0];
-        return count + " active · " + ShortLabel(lead) + " " + Popup.ElapsedText(lead.Elapsed(at));
+        return count + " active · " + FormatAgentLabel(lead, true) + " " + Popup.ElapsedText(lead.Elapsed(at));
     }
 
     internal static List<AgentRow> SelectVisibleRows(IList<AgentRow> agents, DateTimeOffset at, int limit)
@@ -4678,7 +4703,7 @@ internal sealed class MiniHud : Form
                 PaintPill(graphics, agent, Color.FromArgb(105, accent));
                 FillDot(graphics, accent, agent.Left + Scale(7), center, Scale(6));
                 int labelX = agent.Left + Scale(18);
-                TextRenderer.DrawText(graphics, ShortLabel(row), bodyFont,
+                TextRenderer.DrawText(graphics, FormatAgentLabel(row, false), bodyFont,
                     new Rectangle(labelX, top, agent.Right - labelX - Scale(6), pillHeight), Theme.Primary, LineFlags);
             }
             if (clip.IntersectsWith(conduit)) PaintConduit(graphics, conduit, accent, center);
@@ -5113,7 +5138,7 @@ internal sealed class TrayApp : ApplicationContext
         var reading = monitor.Reading;
         var observed = reading.Mode == ServerMode.Running ? telemetry.Reading : default(TelemetryReading);
         var snapshot = observed.Snapshot;
-        int count = snapshot == null ? 0 : snapshot.Agents.Count;
+        int count = snapshot == null ? 0 : snapshot.ActiveWorkers;
         var messages = alerts.Update(snapshot, reading.Mode, reading.UnexpectedStops, DateTimeOffset.UtcNow,
             preferences.Muted, observed.IsStale);
         if (alerts.FreshWatchdog) hud.Wake();
@@ -5291,6 +5316,12 @@ internal static class SelfTest
             CheckCanonicalLanes(serializer);
             passed.Add("lanes");
 
+            CheckParallelWorkers(serializer, now);
+            passed.Add("parallel-workers");
+
+            CheckHudAgentLabels(now);
+            passed.Add("hud-agent-labels");
+
             var ledger = new AlertLedger();
             Check(ledger.Update(snapshot, ServerMode.Running, 0, now.AddSeconds(-1), false).Count == 0, "watchdog before threshold");
             Check(ledger.Update(snapshot, ServerMode.Running, 0, now, false).Single() ==
@@ -5445,6 +5476,81 @@ internal static class SelfTest
             { "id", id }, { "name", name }, { "kind", kind }, { "provider", provider },
             { "role", role }, { "short", "Agent" }, { "status", status }, { "active", status == "running" }
         };
+    }
+
+    private static void CheckParallelWorkers(JavaScriptSerializer serializer, DateTimeOffset now)
+    {
+        var hydrogen = LaneFixture("model-gemini-4-hydrogen-high", "Hydrogen 4 (High)", "model", "antigravity");
+        hydrogen["workers"] = 5;
+        hydrogen["startedAt"] = now.AddMinutes(-6).ToString("o", CultureInfo.InvariantCulture);
+        var solHigh = LaneFixture("model-gpt-6-2-sol-high", "Sol 6.2 (High)", "model", "codex");
+        solHigh["workers"] = 2;
+        solHigh["effort"] = "HIGH";
+        var solMedium = LaneFixture("model-gpt-6-2-sol-medium", "Sol 6.2 (Medium)", "model", "codex");
+        solMedium["effort"] = "medium";
+        var lunaHigh = LaneFixture("model-gpt-6-luna-high", "Luna 6 (High)", "model", "codex");
+        lunaHigh["effort"] = "high";
+        var lunaMax = LaneFixture("model-gpt-6-luna-max", "Luna 6 (Max)", "model", "codex");
+        lunaMax["effort"] = "max";
+        var astra = LaneFixture("model-gpt-6-2-astra", "Astra 6.2", "model", "codex");
+        var sonnet = LaneFixture("claude", "Claude · Sonnet (High)", "core", "claude");
+        sonnet["workers"] = 2;
+        sonnet["effort"] = "high";
+        var opusLow = LaneFixture("model-claude-opus-low", "Claude · Opus (Low)", "model", "claude");
+        opusLow["workers"] = 2;
+        opusLow["effort"] = "low";
+        var opusMedium = LaneFixture("model-claude-opus-medium", "Claude · Opus (Medium)", "model", "claude");
+        opusMedium["effort"] = "medium";
+        var cursor = LaneFixture("cursor", "Cursor · Agent", "ide", "cursor");
+        cursor["short"] = "Cursor";
+        cursor["workers"] = 3;
+        var deepseek = LaneFixture("deepseek", "DeepSeek", "external", "external");
+        deepseek["workers"] = 2;
+        var cursorModel = LaneFixture("model-cursor-fixture", "Cursor model", "model", "cursor");
+        cursorModel["effort"] = "xlow";
+        var ignored = LaneFixture("quiet-lane", "Quiet", status: "quiet");
+        ignored["workers"] = 999;
+        var input = new { projects = new {
+            alpha = new { lanes = new[] { hydrogen, solHigh, solMedium, lunaHigh, lunaMax, astra, sonnet, opusLow, opusMedium, cursor, deepseek } },
+            beta = new { lanes = new[] { solMedium, cursorModel } },
+            gamma = new { lanes = new[] { lunaMax, opusMedium } },
+            delta = new { lanes = new[] { astra, ignored } }
+        } };
+        var snapshot = Snapshot.Parse(serializer.Serialize(input), serializer);
+        Check(snapshot.Projects == 4 && snapshot.Agents.Count == 16 && snapshot.ActiveWorkers == 26, "parallel worker totals across four projects");
+        var row = snapshot.Agents.Single(agent => agent.Role == "model-gemini-4-hydrogen-high");
+        Check(row.Workers == 5 && row.DisplayLabel == "Hydrogen 4 (High) ×5", "parallel lane display label");
+        Check(snapshot.Agents.Single(agent => agent.Role == "model-gpt-6-2-sol-high").Effort == "high" &&
+            snapshot.Agents.Single(agent => agent.Role == "model-claude-opus-low").Effort == "low" &&
+            snapshot.Agents.Single(agent => agent.Role == "model-cursor-fixture").Effort == "xlow", "model effort readback");
+        Check(MiniHud.FormatPillSummary(ServerMode.Running, new TelemetryReading(snapshot, false), now).StartsWith("26 active · "), "HUD active worker total");
+        Check(Theme.Tooltip(ServerMode.Running, snapshot.ActiveWorkers, false).Contains("26 active"), "tooltip active worker total");
+
+        var ledger = new AlertLedger();
+        ledger.Update(snapshot, ServerMode.Running, 0, now, false);
+        hydrogen["workers"] = 3;
+        var scaled = Snapshot.Parse(serializer.Serialize(input), serializer);
+        Check(scaled.ActiveWorkers == 24 && scaled.Agents.Single(agent => agent.Role == row.Role).Key == row.Key &&
+            ledger.Update(scaled, ServerMode.Running, 0, now, false).Count == 0, "worker scaling keeps the watchdog identity");
+        hydrogen["workers"] = 1000;
+        hydrogen["effort"] = "invalid";
+        deepseek["workers"] = 0;
+        var bounded = Snapshot.Parse(serializer.Serialize(input), serializer);
+        Check(bounded.Agents.Single(agent => agent.Role == row.Role).Workers == 999 &&
+            bounded.Agents.Single(agent => agent.Role == row.Role).Effort == null &&
+            bounded.Agents.Single(agent => agent.Role == "deepseek").Workers == 1, "worker clamp and invalid effort");
+    }
+
+    private static void CheckHudAgentLabels(DateTimeOffset now)
+    {
+        var hydrogen = new AgentRow("hydrogen", "Fixture", "Hydrogen 4 (High)", "Working", "model-gemini-4-hydrogen-high", now, 5, "high");
+        var sonnet = new AgentRow("sonnet", "Fixture", "Claude · Sonnet (High)", "Working", "claude", now, 5, "high");
+        var singleSonnet = new AgentRow("single", "Fixture", sonnet.Label, sonnet.Focus, sonnet.Role, now, 1, "high");
+        Check(MiniHud.FormatAgentLabel(hydrogen, false) == "Hydrogen 4 (High) ×5" &&
+            MiniHud.FormatAgentLabel(sonnet, false) == "Sonnet (High) ×5", "expanded HUD keeps effort and worker count");
+        Check(MiniHud.FormatAgentLabel(hydrogen, true) == "Hydrogen 4 ×5" &&
+            MiniHud.FormatAgentLabel(sonnet, true) == "Sonnet ×5" &&
+            MiniHud.FormatAgentLabel(singleSonnet, true) == "Sonnet (High)", "compact HUD removes effort only when needed");
     }
 
     private static void CheckCatalogReplacement(JavaScriptSerializer serializer)
@@ -5612,6 +5718,8 @@ internal static class SelfTest
                 LaneFixture("model-mismatch", "Model mismatch"), LaneFixture("wrong-slot", "Wrong slot", "parallel", "codex"),
                 neon, claude, codex, parallel, model, external, LaneFixture("synthesis", "Duplicate"), recent, unknown,
                 quiet, LaneFixture("unknown-lane", "Unknown lane", status: "unknown"),
+                LaneFixture("filler-a", "Quiet", status: "quiet"), LaneFixture("filler-b", "Quiet", status: "quiet"),
+                LaneFixture("filler-c", "Quiet", status: "quiet"), LaneFixture("filler-d", "Quiet", status: "quiet"),
                 LaneFixture("last-slot", "Last slot"), LaneFixture("overflow", "Overflow")
             },
             delegations = new[] {
@@ -5652,7 +5760,7 @@ internal static class SelfTest
             fallbackClaude.All(row => row.Label == "Claude · Opus"), "per-ID fallback preserves only unrepresented legacy Claude");
 
         var merged = Snapshot.Parse(serializer.Serialize(new { projects = new { lab = new {
-            lanes = Enumerable.Range(1, 7).Select(i => LaneFixture("extra-" + i, "Canonical", status: "quiet")).ToArray(),
+            lanes = Enumerable.Range(1, 11).Select(i => LaneFixture((i <= 7 ? "extra-" : "filler-") + i, "Canonical", status: "quiet")).ToArray(),
             roles = new { extras = new[] {
                 new { id = "extra-1", name = "Shadowed", active = true },
                 new { id = "extra-8", name = "Fallback", active = true },

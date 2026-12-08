@@ -412,6 +412,7 @@ export function createCursorActivity({
     state.partial ||= index.partial;
     const projects = {};
     const byId = new Map();
+    const activeById = new Map();
     for (const { file, target } of index.files) {
       const current = fileStat(io, base, file, state);
       if (!current?.stats.size || current.target !== target) continue;
@@ -439,6 +440,11 @@ export function createCursorActivity({
       const item = cached.parsed;
       if (!item || item.lastMs > now) continue;
       const active = item.open && fresh(item.lastMs, now, activeMs);
+      if (active) {
+        const transcripts = activeById.get(item.id) ?? new Map();
+        transcripts.set(target, { startedMs: item.startedMs, lastMs: item.lastMs });
+        activeById.set(item.id, transcripts);
+      }
       const previous = byId.get(item.id);
       if (!previous || (active && !previous.active) || (active === previous.active && item.lastMs > previous.lastMs)) {
         byId.set(item.id, { ...item, active });
@@ -459,11 +465,16 @@ export function createCursorActivity({
       const item = byId.get(id);
       const ideOpen = ideByProject?.get(id)?.has("cursor") || workspace?.open?.has(id) || fresh(workspace?.times?.get(id), now, IDE_OPEN_WINDOW_MS);
       if (!item && !ideOpen) continue;
-      Object.defineProperty(projects, id, { enumerable: true, value: {
+      const activeTranscripts = [...(activeById.get(id)?.values() ?? [])];
+      const observed = {
         ...(item ? { active: item.active, activity: item.activity ?? ACTIVITY_LABELS.other, lastActivity: new Date(item.lastMs).toISOString(),
           ...(item.active ? { startedAt: new Date(item.startedMs).toISOString() } : {}) } : {}),
+        ...(activeTranscripts.length > 1 ? { workers: activeTranscripts.length } : {}),
         ...(ideOpen ? { ideOpen: true } : {}),
-      } });
+      };
+      // Process reconciliation needs each start, while the observation only publishes the aggregate.
+      if (activeTranscripts.length) Object.defineProperty(observed, "activeTranscripts", { value: activeTranscripts });
+      Object.defineProperty(projects, id, { enumerable: true, value: observed });
     }
     return { projects, ...(state.partial ? { partial: true } : {}) };
   };
