@@ -11,7 +11,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2011%20Tray%20%C2%B7%20Cross--Platform%20Web%20UI-blue.svg)](#-30-second-quick-start)
 
-<img src="docs/assets/relaydock-demo.gif" alt="RelayDock demo: Signal Flow Map dark, light blueprint, and Work Board" width="860" />
+<img src="docs/assets/relaydock-demo.gif" alt="RelayDock demo: Signal Flow Map dark with parallel worker lanes, 60fps right-rail Tracked projects drawer, light blueprint, and Work Board" width="860" />
 
 <br />
 
@@ -29,11 +29,13 @@
 
 | | What you get | How |
 |---|---|---|
+| **Multi-provider `(model, effort)` & `×N` lanes** | Track parallel runs across every provider | Groups Claude (`Sonnet`/`Opus`/`Haiku`), Codex (`Sol`/`Luna`/`Astra`), Antigravity (`Neon`/`Hydrogen`/`Carbon`/`Flash`), and Cursor by `(model, effort)` with live parallel worker counts (`×N`) |
+| **Signal Flow Map + Tracked Projects drawer** | Stay focused without clutter | Defaults to **Active only** with vertical centering and an `840 px` readability floor, deduplicates git worktrees, and includes a 60fps right-rail **Tracked projects** switchboard to mute idle repos live |
 | **Native tray footprint** | `~260 KB` single C# WinForms `.exe` | Zero Electron, zero WebView2, zero VRAM |
 | **Zero-config auto-discovery** | Active workspaces appear on their own | Reads `~/.claude/projects/` and `~/.codex/sessions/`; falls back cleanly to the current repo or Demo Mode |
 | **Local AI app dock + hardware telemetry** | Start and stop local AI servers in one click | Hidden-CMD launcher wrapped in Win32 Job Objects, live VRAM (NVIDIA), RAM, CPU, GPU °C/%, plus a sanitized live **Logs** tab |
 | **Always-reachable UX** | The dock is never more than one gesture away | Floating Mini-HUD (`Apps · N` one-click toggle, 58% auto-dim), global hotkey `Ctrl+Alt+I`, `Pin` keep-open mode, instant tray click |
-| **Truth-first and read-only** | You can trust what it shows | `0` LLM tokens, loopback `127.0.0.1` only, secret/path redaction, HTTP `403` protection on local configs, 560+ automated tests and a 20/20 tray self-test |
+| **Truth-first and read-only** | You can trust what it shows | `0` LLM tokens, loopback `127.0.0.1` only, secret/path redaction, HTTP `403` protection on local configs, 590+ automated tests and a 22/22 tray self-test |
 
 RelayDock separates `Running` (live run), `Recent activity`, `IDE open`, `Quiet` (verified quiet), and `Unverified` (stale, partial, or unreadable source). It never claims "quiet" or "clean" when it cannot verify it.
 
@@ -159,7 +161,7 @@ npm.cmd --prefix .\visual-office test
 python -B -m unittest discover -s tests -v
 ```
 
-Tray binary self-test (20 checks):
+Tray binary self-test (22 checks):
 
 ```powershell
 $tmp = Join-Path $env:TEMP 'RelayDock-test.exe'
@@ -173,7 +175,7 @@ $tmp = Join-Path $env:TEMP 'RelayDock-test.exe'
 
 ```text
 .
-├── .github/workflows/          # Windows CI (ci.yml) and release build (release.yml)
+├── .github/workflows/          # Linux + Windows CI (ci.yml) and release build (release.yml)
 ├── docs/                       # Architecture, security, product scope, README assets
 ├── izu_office/                 # Python Win32 Job Object helper
 ├── tests/                      # Python Job Object unit tests
