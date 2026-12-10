@@ -1,10 +1,10 @@
 <div align="center">
 
-<img src="visual-office/tray/relaydock-icon.svg" width="72" alt="RelayDock logo" />
+<img src="docs/assets/social-preview.png" alt="RelayDock — Native Glass Dock, Signal Flow Map, and Zero-Token AI Agent Monitor" width="860" />
 
 # RelayDock
 
-**A ~260 KB native Windows macOS-style Glass Dock, floating Mini-HUD, and zero-token Signal Flow Map for monitoring Claude Code, Codex, Cursor, and Local AI servers — zero Electron, zero VRAM.**
+**A ~305 KB native Windows macOS-style Glass Dock, floating Mini-HUD, and zero-token Signal Flow Map for monitoring Claude Code, Codex, Cursor, and Local AI servers — zero Electron, zero VRAM.**
 
 [![CI](https://github.com/Izu117/RelayDock/actions/workflows/ci.yml/badge.svg)](https://github.com/Izu117/RelayDock/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Izu117/RelayDock?display_name=tag)](https://github.com/Izu117/RelayDock/releases)
@@ -31,11 +31,13 @@
 |---|---|---|
 | **Multi-provider `(model, effort)` & `×N` lanes** | Track parallel runs across every provider | Groups Claude (`Sonnet`/`Opus`/`Haiku`), Codex (`Sol`/`Luna`/`Astra`), Antigravity (`Neon`/`Hydrogen`/`Carbon`/`Flash`), and Cursor by `(model, effort)` with live parallel worker counts (`×N`) |
 | **Signal Flow Map + Tracked Projects drawer** | Stay focused without clutter | Defaults to **Active only** with vertical centering and an `840 px` readability floor, deduplicates git worktrees, and includes a 60fps right-rail **Tracked projects** switchboard to mute idle repos live |
-| **Native tray footprint** | `~260 KB` single C# WinForms `.exe` | Zero Electron, zero WebView2, zero VRAM |
+| **Native tray footprint** | `~305 KB` single C# WinForms `.exe` | Zero Electron, zero WebView2, zero Python, zero VRAM |
+| **Local AI auto-scan + `+ Add App` presets** | Zero-config Local AI discovery on the Glass Dock | Single `GetExtendedTcpTable` pass detects live `Ollama (:11434)`, `LM Studio (:1234)`, `ComfyUI (:8188)`, `Everyweeb (:8765)`, and `SubLoom (:8766)` with 1-click `Open` and inline `+ Add App` preset picker |
+| **Zero-Token Clean Resume Pack** | Start fresh chats without re-scanning the repo | 1-click `Resume` button copies a compact, sanitized context pack with live `~N tokens` estimate |
 | **Zero-config auto-discovery** | Active workspaces appear on their own | Reads `~/.claude/projects/` and `~/.codex/sessions/`; falls back cleanly to the current repo or Demo Mode |
 | **Local AI app dock + hardware telemetry** | Start and stop local AI servers in one click | Hidden-CMD launcher wrapped in Win32 Job Objects, live VRAM (NVIDIA), RAM, CPU, GPU °C/%, plus a sanitized live **Logs** tab |
 | **Always-reachable UX** | The dock is never more than one gesture away | Floating Mini-HUD (`Apps · N` one-click toggle, 58% auto-dim), global hotkey `Ctrl+Alt+I`, `Pin` keep-open mode, instant tray click |
-| **Truth-first and read-only** | You can trust what it shows | `0` LLM tokens, loopback `127.0.0.1` only, secret/path redaction, HTTP `403` protection on local configs, 590+ automated tests and a 22/22 tray self-test |
+| **Truth-first and read-only** | You can trust what it shows | `0` LLM tokens, loopback `127.0.0.1` only, secret/path redaction, HTTP `403` protection on local configs, 600+ automated tests and a 23/23 tray self-test |
 
 RelayDock separates `Running` (live run), `Recent activity`, `IDE open`, `Quiet` (verified quiet), and `Unverified` (stale, partial, or unreadable source). It never claims "quiet" or "clean" when it cannot verify it.
 
@@ -161,7 +163,7 @@ npm.cmd --prefix .\visual-office test
 python -B -m unittest discover -s tests -v
 ```
 
-Tray binary self-test (22 checks):
+Tray binary self-test (23 checks):
 
 ```powershell
 $tmp = Join-Path $env:TEMP 'RelayDock-test.exe'
@@ -186,6 +188,13 @@ $tmp = Join-Path $env:TEMP 'RelayDock-test.exe'
 ├── CONTRIBUTING.md             # Contribution guide
 └── LICENSE                     # MIT
 ```
+
+---
+
+## Upcoming
+
+- **Standalone `.exe` Mode (Zero Git / Node / Python):** Double-click `RelayDock.exe` directly from GitHub Releases on Windows 10/11 to open the Glass Dock, Mini-HUD, hardware telemetry, and Local AI port auto-scanner with zero repository setup (persisting `office-apps.json` under `%LOCALAPPDATA%\RelayDock\`).
+- **Opt-in `Init Shared Brain`:** One-command bootstrap to scaffold a minimal `SHARED_BRAIN/` folder for handoff tracking and Brain Hygiene audits while keeping default usage strictly zero-config.
 
 ---
 
