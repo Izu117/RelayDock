@@ -967,21 +967,47 @@ internal sealed class Listener
 
     internal static Dictionary<int, int> FindPortPids(IEnumerable<int> ports)
     {
-        // A zero owner denotes multiple listeners. An ambiguous port still blocks a new launch.
-        var owners = ports.Distinct().ToDictionary(port => port, port => new HashSet<int>());
-        if (owners.Count != 0)
-        {
-            ReadListeners(2, (port, pid, exact) => AddOwner(owners, port, pid));
-            ReadListeners(23, (port, pid, exact) => AddOwner(owners, port, pid));
-        }
-        return owners.Where(pair => pair.Value.Count > 0)
-            .ToDictionary(pair => pair.Key, pair => pair.Value.Count == 1 ? pair.Value.First() : 0);
+        return ScanPorts(ports).All;
     }
 
-    private static void AddOwner(Dictionary<int, HashSet<int>> owners, int port, int pid)
+    internal enum BindAddress { Other, IPv4Loopback, IPv4Wildcard, IPv4Mapped, IPv6Loopback, IPv6Wildcard }
+
+    internal sealed class PortScan
     {
-        HashSet<int> pids;
-        if (owners.TryGetValue(port, out pids)) pids.Add(pid);
+        internal readonly Dictionary<int, int> All = new Dictionary<int, int>();
+        internal readonly Dictionary<int, int> IPv4 = new Dictionary<int, int>();
+        internal readonly Dictionary<int, int> Localhost = new Dictionary<int, int>();
+
+        internal void Add(int port, int pid, BindAddress address)
+        {
+            AddOwner(All, port, pid);
+            if (address == BindAddress.Other) return;
+            AddOwner(Localhost, port, pid);
+            if (address != BindAddress.IPv6Loopback && address != BindAddress.IPv6Wildcard) AddOwner(IPv4, port, pid);
+        }
+
+        private static void AddOwner(Dictionary<int, int> owners, int port, int pid)
+        {
+            // A zero owner denotes multiple listeners. An ambiguous port still blocks a new launch.
+            int previous;
+            owners[port] = owners.TryGetValue(port, out previous) && previous != pid ? 0 : pid;
+        }
+    }
+
+    internal static PortScan ScanPorts(IEnumerable<int> ports)
+    {
+        var requested = new HashSet<int>(ports);
+        var scan = new PortScan();
+        if (requested.Count != 0)
+        {
+            Action<int, int, BindAddress> collect = (port, pid, address) =>
+            {
+                if (requested.Contains(port)) scan.Add(port, pid, address);
+            };
+            ReadListeners(2, collect);
+            ReadListeners(23, collect);
+        }
+        return scan;
     }
 
     internal static int? FindPortPid(int port)
@@ -993,16 +1019,30 @@ internal sealed class Listener
     private static bool CollectListeners(int family, int port, HashSet<int> exact)
     {
         bool wildcard = false;
-        ReadListeners(family, delegate(int localPort, int pid, bool exactV4)
+        ReadListeners(family, delegate(int localPort, int pid, BindAddress address)
         {
             if (localPort != port) return;
-            if (exactV4) exact.Add(pid);
-            else wildcard = true;
-        }, officeOnly: true);
+            if (address == BindAddress.IPv4Loopback) exact.Add(pid);
+            else if (address != BindAddress.Other && address != BindAddress.IPv6Loopback) wildcard = true;
+        });
         return wildcard;
     }
 
-    private static void ReadListeners(int family, Action<int, int, bool> visit, bool officeOnly = false)
+    internal static BindAddress ClassifyAddress(bool v4, long first, long second)
+    {
+        if (v4)
+        {
+            if (first == 0x0100007f) return BindAddress.IPv4Loopback;
+            return first == 0 ? BindAddress.IPv4Wildcard : BindAddress.Other;
+        }
+        if (first != 0) return BindAddress.Other;
+        if (second == 0) return BindAddress.IPv6Wildcard;
+        if (second == 0x0100000000000000L) return BindAddress.IPv6Loopback;
+        if (second == 0x00000000ffff0000L || second == 0x0100007fffff0000L) return BindAddress.IPv4Mapped;
+        return BindAddress.Other;
+    }
+
+    private static void ReadListeners(int family, Action<int, int, BindAddress> visit)
     {
         // TCP_TABLE_OWNER_PID_LISTENER = 3. Native rows have only byte arrays and 32-bit fields.
         const uint insufficientBuffer = 122;
@@ -1022,24 +1062,9 @@ internal sealed class Listener
                 {
                     int portOffset = row + (v4 ? 8 : 20);
                     int localPort = (Marshal.ReadByte(table, portOffset) << 8) | Marshal.ReadByte(table, portOffset + 1);
-                    if (!officeOnly)
-                    {
-                        visit(localPort, Marshal.ReadInt32(table, row + (v4 ? 20 : 52)), false);
-                    }
-                    else if (v4)
-                    {
-                        int address = Marshal.ReadInt32(table, row + 4);
-                        bool exact = address == 0x0100007f;
-                        if (exact || address == 0)
-                            visit(localPort, Marshal.ReadInt32(table, row + 20), exact);
-                    }
-                    else
-                    {
-                        long first = Marshal.ReadInt64(table, row);
-                        long second = Marshal.ReadInt64(table, row + 8);
-                        if (first == 0 && (second == 0 || second == 0x00000000ffff0000L || second == 0x0100007fffff0000L))
-                            visit(localPort, Marshal.ReadInt32(table, row + 52), false);
-                    }
+                    var address = v4 ? ClassifyAddress(true, Marshal.ReadInt32(table, row + 4), 0)
+                        : ClassifyAddress(false, Marshal.ReadInt64(table, row), Marshal.ReadInt64(table, row + 8));
+                    visit(localPort, Marshal.ReadInt32(table, row + (v4 ? 20 : 52)), address);
                 }
                 return;
             }
@@ -1047,6 +1072,49 @@ internal sealed class Listener
         }
         if (family == 23 && result == 50) return; // IPv6 support can be disabled.
         throw new InvalidOperationException("Unable to check port ownership.");
+    }
+}
+
+internal sealed class LocalAiPreset
+{
+    internal readonly string Id, Name, Subtitle, Url;
+    internal readonly int Port;
+
+    internal LocalAiPreset(string id, string name, string subtitle, int port, string url)
+    {
+        Id = id;
+        Name = name;
+        Subtitle = subtitle;
+        Port = port;
+        Url = url;
+    }
+}
+
+internal static class LocalAiCatalog
+{
+    internal static readonly LocalAiPreset[] Presets =
+    {
+        new LocalAiPreset("ollama", "Ollama", ":11434 · Local LLM", 11434, "http://127.0.0.1:11434/"),
+        new LocalAiPreset("lm-studio", "LM Studio", ":1234 · LLM server", 1234, "http://127.0.0.1:1234/"),
+        new LocalAiPreset("comfyui", "ComfyUI", ":8188 · Image studio", 8188, "http://127.0.0.1:8188/"),
+        new LocalAiPreset("everyweeb", "Everyweeb", ":8765 · Local AI UI", 8765, "http://127.0.0.1:8765/"),
+        new LocalAiPreset("subloom", "SubLoom", ":8766 · Subtitle studio", 8766, "http://127.0.0.1:8766/")
+    };
+
+    internal static LocalAiPreset Find(string id) { return Array.Find(Presets, preset => preset.Id == id); }
+}
+
+internal sealed class DiscoveredApp
+{
+    internal readonly LocalAiPreset Preset;
+    internal readonly int Pid;
+    internal readonly bool IsLive;
+
+    internal DiscoveredApp(LocalAiPreset preset, int pid)
+    {
+        Preset = preset;
+        Pid = pid;
+        IsLive = true;
     }
 }
 
@@ -1058,6 +1126,7 @@ internal sealed class AppConfig
     internal readonly string[] Args;
     internal readonly int Port;
     internal readonly Uri Url;
+    internal bool HasExe { get { return !string.IsNullOrEmpty(Exe); } }
 
     internal AppConfig(string id, string name, string subtitle, string exe, string[] args, string cwd, int port, Uri url,
         string iconPath = null)
@@ -1077,6 +1146,11 @@ internal sealed class AppConfig
 internal sealed class AppRegistry
 {
     private const int MaxBytes = 256 * 1024;
+    private const int MaxApps = 12;
+    private const string RegistryPath = @"visual-office\office-apps.json";
+    private const string ReadFailure = "Could not read office-apps.json.";
+    private static readonly object presetWriteLock = new object();
+    private static readonly Encoding RegistryEncoding = new UTF8Encoding(false, true);
     private static readonly Regex IdPattern = new Regex(@"\A[a-z0-9][a-z0-9-]{1,31}\z");
     private static readonly Regex DrivePath = new Regex(@"\A[A-Za-z]:\\[^/:<>""|?*]*\z");
     private static readonly Regex DeviceName = new Regex(@"\A(?:CON|PRN|AUX|NUL|(?:COM|LPT)[1-9\u00b9\u00b2\u00b3])\z",
@@ -1096,32 +1170,19 @@ internal sealed class AppRegistry
     {
         try
         {
-            string path = Path.Combine(repoPath, @"visual-office\office-apps.json");
-            using (var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            object[] items;
+            int appsEnd;
+            using (var file = OpenRegistryReader(Path.Combine(repoPath, RegistryPath)))
+                ReadRegistry(file, serializer, out items, out appsEnd);
+            if (items.Length > MaxApps) throw new FormatException();
+            var registry = new AppRegistry();
+            var ids = new HashSet<string>(StringComparer.Ordinal);
+            foreach (object item in items)
             {
-                if (file.Length > MaxBytes) throw new FormatException();
-                var bytes = new byte[(int)file.Length + 1];
-                int count = 0, read;
-                while (count < bytes.Length && (read = file.Read(bytes, count, bytes.Length - count)) > 0) count += read;
-                if (count != bytes.Length - 1) throw new FormatException();
-                int bom = count >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf ? 3 : 0;
-                string json = new UTF8Encoding(false, true).GetString(bytes, bom, count - bom);
-                // Match consecutive tokens on a bounded input. The grammar check rejects trailing commas and literals.
-                int cursor = 0;
-                if (!ReadJsonValue(json, ref cursor, 0) || json.Skip(cursor).Any(ch => " \t\r\n".IndexOf(ch) < 0))
-                    throw new FormatException();
-                var map = Json.Map(serializer.DeserializeObject(json));
-                var items = Json.Get(map, "apps") as object[];
-                if (items == null || items.Length > 12) throw new FormatException();
-                var registry = new AppRegistry();
-                var ids = new HashSet<string>(StringComparer.Ordinal);
-                foreach (object item in items)
-                {
-                    AppConfig app = Validate(Json.Map(item));
-                    if (app != null && ids.Add(app.Id)) registry.Apps.Add(app);
-                }
-                return registry.Apps.Count == items.Length ? registry : WithInvalidEntries(registry);
+                AppConfig app = Validate(Json.Map(item));
+                if (app != null && ids.Add(app.Id)) registry.Apps.Add(app);
             }
+            return registry.Apps.Count == items.Length ? registry : WithInvalidEntries(registry);
         }
         catch (FileNotFoundException) { return new AppRegistry(); }
         catch (DirectoryNotFoundException) { return new AppRegistry(); }
@@ -1133,7 +1194,156 @@ internal sealed class AppRegistry
         catch (OverflowException) { return Unreadable(); }
     }
 
-    private static AppRegistry Unreadable() { return new AppRegistry("Could not read office-apps.json."); }
+    private static AppRegistry Unreadable() { return new AppRegistry(ReadFailure); }
+
+    private static FileStream OpenRegistryReader(string path)
+    {
+        return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+    }
+
+    private static FileStream OpenRegistryForPreset(string path)
+    {
+        try { return new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.Read); }
+        catch (FileNotFoundException) { return null; }
+        catch (DirectoryNotFoundException) { return null; }
+        catch (IOException) { return OpenRegistryReader(path); }
+        catch (UnauthorizedAccessException) { return OpenRegistryReader(path); }
+    }
+
+    private static string ReadRegistry(FileStream file, JavaScriptSerializer serializer, out object[] items, out int appsEnd)
+    {
+        if (file.Length > MaxBytes) throw new FormatException();
+        var bytes = new byte[(int)file.Length + 1];
+        int count = 0, read;
+        while (count < bytes.Length && (read = file.Read(bytes, count, bytes.Length - count)) > 0) count += read;
+        if (count != bytes.Length - 1) throw new FormatException();
+        int bom = count >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf ? 3 : 0;
+        string json = RegistryEncoding.GetString(bytes, bom, count - bom);
+
+        // Locate the end of the apps array while checking the strict JSON grammar.
+        int cursor = 0;
+        appsEnd = -1;
+        if (NextJsonToken(json, ref cursor) != '{') throw new FormatException();
+        char next;
+        do
+        {
+            int keyStart = cursor;
+            if (NextJsonToken(json, ref cursor) != '"') throw new FormatException();
+            string key = serializer.Deserialize<string>(json.Substring(keyStart, cursor - keyStart));
+            if (NextJsonToken(json, ref cursor) != ':' || !ReadJsonValue(json, ref cursor, 1)) throw new FormatException();
+            if (key == "apps")
+            {
+                if (appsEnd >= 0 || json[cursor - 1] != ']') throw new FormatException();
+                appsEnd = cursor - 1;
+            }
+            next = NextJsonToken(json, ref cursor);
+        } while (next == ',');
+        if (next != '}' || appsEnd < 0 || json.Skip(cursor).Any(ch => " \t\r\n".IndexOf(ch) < 0)) throw new FormatException();
+        items = Json.Get(Json.Map(serializer.DeserializeObject(json)), "apps") as object[];
+        if (items == null) throw new FormatException();
+        return json;
+    }
+
+    internal static bool AddPreset(string repoPath, LocalAiPreset preset, JavaScriptSerializer serializer, out string notice)
+    {
+        notice = "Invalid local AI preset.";
+        if (preset == null) return false;
+        var entry = new Dictionary<string, object>
+        {
+            { "id", preset.Id }, { "name", preset.Name }, { "subtitle", preset.Subtitle },
+            { "port", preset.Port }, { "url", preset.Url }
+        };
+        if (Validate(entry) == null) return false;
+
+        lock (presetWriteLock)
+        {
+            notice = ReadFailure;
+            try
+            {
+                string path = Path.Combine(repoPath, RegistryPath);
+                using (var file = OpenRegistryForPreset(path))
+                {
+                    string json = null;
+                    int appsEnd = 0, appCount = 0;
+                    if (file != null)
+                    {
+                        object[] items;
+                        json = ReadRegistry(file, serializer, out items, out appsEnd);
+                        if (items.Select(Json.Map).Any(app => Json.Text(app, "id") == preset.Id || Equals(Json.Get(app, "port"), preset.Port)))
+                        {
+                            notice = preset.Name + " is already in office-apps.json.";
+                            return false;
+                        }
+                        appCount = items.Length;
+                        if (appCount >= MaxApps)
+                        {
+                            notice = "App dock limit (12) reached.";
+                            return false;
+                        }
+                    }
+
+                    notice = "Could not write office-apps.json.";
+                    if (file != null && !file.CanWrite) return false;
+                    string item = serializer.Serialize(entry);
+                    if (file == null) json = "{\"apps\":[" + item + "]}";
+                    else
+                    {
+                        // Insert before trailing array whitespace so existing entries and metadata stay intact.
+                        while (" \t\r\n".IndexOf(json[appsEnd - 1]) >= 0) appsEnd--;
+                        json = json.Insert(appsEnd, (appCount == 0 ? "" : ",\r\n    ") + item);
+                    }
+                    byte[] bytes = RegistryEncoding.GetBytes(json);
+                    if (bytes.Length > MaxBytes) return false;
+                    if (file == null)
+                    {
+                        if (!CreateRegistry(path, bytes)) return false;
+                    }
+                    else
+                    {
+                        file.Seek(0, SeekOrigin.Begin);
+                        file.Write(bytes, 0, bytes.Length);
+                        file.SetLength(bytes.Length);
+                        file.Flush(true);
+                    }
+                }
+                notice = "Added " + preset.Name + " (:" + preset.Port + ").";
+                return true;
+            }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+            catch (ArgumentException) { return false; }
+            catch (InvalidOperationException) { return false; }
+            catch (FormatException) { return false; }
+            catch (OverflowException) { return false; }
+        }
+    }
+
+    internal static bool CreateRegistry(string path, byte[] bytes)
+    {
+        string temp = path + ".tmp";
+        bool created = false;
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path));
+            using (var file = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                created = true;
+                file.Write(bytes, 0, bytes.Length);
+            }
+            if (!Native.MoveFileEx(temp, path, 0)) return false;
+            created = false;
+            return true;
+        }
+        finally
+        {
+            if (created)
+            {
+                try { File.Delete(temp); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+        }
+    }
 
     private static AppRegistry WithInvalidEntries(AppRegistry registry)
     {
@@ -1195,18 +1405,23 @@ internal sealed class AppRegistry
             if (subtitle == null || subtitle.Length > 60) return null;
             subtitle = LogBuffer.Sanitize(subtitle);
         }
-        string exe = SafePath(Json.Text(entry, "exe"));
-        if (exe == null || string.IsNullOrEmpty(Path.GetFileName(exe))) return null;
-        string cwd = entry.TryGetValue("cwd", out value) ? SafePath(value as string) : Path.GetDirectoryName(exe);
-        if (cwd == null) return null;
+        bool monitorOnly = !entry.ContainsKey("exe") && !entry.ContainsKey("cwd") && !entry.ContainsKey("args");
+        string exe = null, cwd = null;
         string[] args = new string[0];
-        if (entry.TryGetValue("args", out value))
+        if (!monitorOnly)
         {
-            var raw = value as object[];
-            if (raw == null || raw.Length > 48) return null;
-            args = raw.Select(item => item as string).ToArray();
-            if (args.Any(arg => arg == null || arg.Length > 512 || arg.IndexOfAny(new[] { '\0', '\r', '\n' }) >= 0))
-                return null;
+            exe = SafePath(Json.Text(entry, "exe"));
+            if (exe == null || string.IsNullOrEmpty(Path.GetFileName(exe))) return null;
+            cwd = entry.TryGetValue("cwd", out value) ? SafePath(value as string) : Path.GetDirectoryName(exe);
+            if (cwd == null) return null;
+            if (entry.TryGetValue("args", out value))
+            {
+                var raw = value as object[];
+                if (raw == null || raw.Length > 48) return null;
+                args = raw.Select(item => item as string).ToArray();
+                if (args.Any(arg => arg == null || arg.Length > 512 || arg.IndexOfAny(new[] { '\0', '\r', '\n' }) >= 0))
+                    return null;
+            }
         }
         int port = 0;
         if (entry.TryGetValue("port", out value))
@@ -1215,7 +1430,8 @@ internal sealed class AppRegistry
             port = (int)value;
         }
         Uri url = null;
-        if (entry.TryGetValue("url", out value) && !TryLoopbackUrl(value as string, out url)) return null;
+        if (entry.TryGetValue("url", out value) && !TryLoopbackUrl(value as string, out url, monitorOnly)) return null;
+        if (monitorOnly && (url == null || url.Port != port)) return null;
         string iconPath = null;
         if (entry.TryGetValue("icon", out value))
         {
@@ -1263,11 +1479,13 @@ internal sealed class AppRegistry
         catch (IOException) { return null; }
     }
 
-    internal static bool TryLoopbackUrl(string text, out Uri url)
+    internal static bool TryLoopbackUrl(string text, out Uri url, bool requireRoot = false)
     {
         url = null;
+        if (string.IsNullOrEmpty(text) || text.Length > 2048) return false;
+        Match match = LoopbackUrl.Match(text);
         Uri parsed;
-        if (string.IsNullOrEmpty(text) || text.Length > 2048 || !LoopbackUrl.IsMatch(text) ||
+        if (!match.Success || (requireRoot && match.Length != text.Length) ||
             text.Any(ch => char.IsControl(ch) || ch == '\\') ||
             !Uri.TryCreate(text, UriKind.Absolute, out parsed) || parsed.Scheme != Uri.UriSchemeHttp ||
             !parsed.IsLoopback || parsed.UserInfo.Length != 0 || parsed.Port <= 0) return false;
@@ -1641,8 +1859,24 @@ internal sealed class AppReading
     }
 
     internal bool IsOn { get { return State == AppState.Running || State == AppState.External; } }
-    internal bool CanToggle { get { return State != AppState.Starting && State != AppState.Occupied &&
+    internal bool CanToggle { get { return Config.HasExe && State != AppState.Starting && State != AppState.Occupied &&
         (State != AppState.External || (Pid > 4 && StartedAt != default(DateTime))); } }
+}
+
+internal sealed class AppDockSnapshot
+{
+    internal readonly AppReading[] Readings;
+    internal readonly DiscoveredApp[] Discovered;
+    internal readonly int[] LivePresetPorts;
+    internal readonly string Notice;
+
+    internal AppDockSnapshot(AppReading[] readings, DiscoveredApp[] discovered, int[] livePresetPorts, string notice)
+    {
+        Readings = readings;
+        Discovered = discovered;
+        LivePresetPorts = livePresetPorts;
+        Notice = notice;
+    }
 }
 
 internal sealed class AppSupervisor : IDisposable
@@ -1666,15 +1900,26 @@ internal sealed class AppSupervisor : IDisposable
     private readonly BlockingCollection<Action> commands = new BlockingCollection<Action>();
     private readonly Thread worker;
     private readonly List<Slot> slots = new List<Slot>();
+    private readonly Func<IEnumerable<int>, Listener.PortScan> scanPorts;
+    private readonly Action<Uri> openBrowser;
+    private Dictionary<int, int> presetOwners = new Dictionary<int, int>();
     private int closing, refreshQueued;
     private long configGeneration;
     private readonly int ownPid;
     internal volatile AppReading[] Readings = new AppReading[0];
+    internal volatile DiscoveredApp[] Discovered = new DiscoveredApp[0];
+    internal volatile int[] LivePresetPorts = new int[0];
+    // Consumers that render these together read a single published snapshot.
+    internal volatile AppDockSnapshot DockSnapshot;
     internal volatile string Notice = "";
 
-    internal AppSupervisor(string repo)
+    internal AppSupervisor(string repo, Func<IEnumerable<int>, Listener.PortScan> scanPorts = null,
+        Action<Uri> openBrowser = null)
     {
         this.repo = repo;
+        this.scanPorts = scanPorts ?? Listener.ScanPorts;
+        this.openBrowser = openBrowser ?? OpenBrowser;
+        DockSnapshot = new AppDockSnapshot(Readings, Discovered, LivePresetPorts, Notice);
         using (var self = Process.GetCurrentProcess()) ownPid = self.Id;
         worker = new Thread(Work) { IsBackground = true, Name = "RelayDock app launcher" };
         worker.Start();
@@ -1712,44 +1957,65 @@ internal sealed class AppSupervisor : IDisposable
 
     private void Publish()
     {
-        Readings = slots.Select(slot => new AppReading(slot.Config, slot.State, slot.Pid, slot.ExitCode, slot.StartedAt,
+        var readings = slots.Select(slot => new AppReading(slot.Config, slot.State, slot.Pid, slot.ExitCode, slot.StartedAt,
             slot.Error, slot.NextConfig == null, slot.Log, configGeneration)).ToArray();
+        var live = LocalAiCatalog.Presets.Where(preset => presetOwners.ContainsKey(preset.Port)).ToArray();
+        var discovered = live.Where(preset => !slots.Any(slot => slot.NextConfig != null &&
+            (slot.Config.Id == preset.Id || slot.Config.Port == preset.Port || slot.NextConfig.Port == preset.Port)))
+            .Select(preset => new DiscoveredApp(preset, presetOwners[preset.Port])).ToArray();
+        var livePorts = live.Select(preset => preset.Port).ToArray();
+        LivePresetPorts = livePorts;
+        Discovered = discovered;
+        Readings = readings;
+        DockSnapshot = new AppDockSnapshot(readings, discovered, livePorts, Notice);
     }
 
     internal void Reload()
     {
+        Queue(ReloadSlots);
+    }
+
+    internal void AddPreset(string presetId)
+    {
         Queue(delegate
         {
-            configGeneration++;
-            var registry = AppRegistry.Load(repo, Json.Serializer());
-            Notice = registry.Notice;
-            var previous = slots.ToDictionary(slot => slot.Config.Id, StringComparer.Ordinal);
-            slots.Clear();
-            foreach (AppConfig config in registry.Apps)
-            {
-                Slot slot;
-                if (previous.TryGetValue(config.Id, out slot))
-                {
-                    slot.NextConfig = config;
-                    if (slot.Child == null)
-                    {
-                        if (slot.Config.Port != config.Port &&
-                            (slot.State == AppState.External || slot.State == AppState.Occupied)) Reset(slot);
-                        slot.Config = config;
-                    }
-                    previous.Remove(config.Id);
-                }
-                else slot = new Slot(config);
-                slots.Add(slot);
-            }
-            // A reload never stops a live managed app. Keep its card until the process is stopped.
-            foreach (Slot slot in previous.Values.Where(item => item.Child != null))
-            {
-                slot.NextConfig = null;
-                slots.Add(slot);
-            }
-            RefreshPorts();
+            string notice;
+            if (AppRegistry.AddPreset(repo, LocalAiCatalog.Find(presetId), Json.Serializer(), out notice)) ReloadSlots();
+            Notice = notice;
         });
+    }
+
+    private void ReloadSlots()
+    {
+        configGeneration++;
+        var registry = AppRegistry.Load(repo, Json.Serializer());
+        Notice = registry.Notice;
+        var previous = slots.ToDictionary(slot => slot.Config.Id, StringComparer.Ordinal);
+        slots.Clear();
+        foreach (AppConfig config in registry.Apps)
+        {
+            Slot slot;
+            if (previous.TryGetValue(config.Id, out slot))
+            {
+                slot.NextConfig = config;
+                if (slot.Child == null)
+                {
+                    if (slot.Config.Port != config.Port &&
+                        (slot.State == AppState.External || slot.State == AppState.Occupied)) Reset(slot);
+                    ApplyNext(slot);
+                }
+                previous.Remove(config.Id);
+            }
+            else slot = new Slot(config);
+            slots.Add(slot);
+        }
+        // A reload never stops a live managed app. Keep its card until the process is stopped.
+        foreach (Slot slot in previous.Values.Where(item => item.Child != null))
+        {
+            slot.NextConfig = null;
+            slots.Add(slot);
+        }
+        RefreshPorts();
     }
 
     internal void Start(string id, long expectedGeneration)
@@ -1766,6 +2032,11 @@ internal sealed class AppSupervisor : IDisposable
             }
             if (slot == null || slot.Child != null || slot.NextConfig == null) return;
             AppConfig config = slot.Config;
+            if (!config.HasExe)
+            {
+                slot.Log.Add("Monitor-only preset; start this app externally.");
+                return;
+            }
             slot.State = AppState.Starting;
             slot.Pid = 0;
             slot.ExitCode = null;
@@ -1808,7 +2079,7 @@ internal sealed class AppSupervisor : IDisposable
         Queue(delegate
         {
             Slot slot = Find(expected.Config.Id);
-            if (slot == null) return;
+            if (slot == null || !slot.Config.HasExe || !expected.Config.HasExe) return;
             if (expected.State == AppState.Running && slot.Child != null &&
                 slot.Pid == expected.Pid && slot.StartedAt == expected.StartedAt)
             {
@@ -1829,7 +2100,7 @@ internal sealed class AppSupervisor : IDisposable
 
     private void StopExternal(Slot slot, AppReading expected)
     {
-        if (expected.Pid <= 4 || expected.Pid == ownPid || expected.Pid != slot.Pid ||
+        if (!slot.Config.HasExe || expected.Pid <= 4 || expected.Pid == ownPid || expected.Pid != slot.Pid ||
             expected.StartedAt == default(DateTime) || slot.StartedAt != expected.StartedAt ||
             slot.Config.Port != expected.Config.Port || expected.Generation != configGeneration) return;
         try
@@ -1858,13 +2129,29 @@ internal sealed class AppSupervisor : IDisposable
             Uri url;
             if (slot == null || !expected.IsOn || slot.State != expected.State || slot.Pid != expected.Pid ||
                 slot.StartedAt != expected.StartedAt || slot.Config != expected.Config || expected.Generation != configGeneration ||
-                slot.Config.Url == null || !AppRegistry.TryLoopbackUrl(slot.Config.Url.OriginalString, out url)) return;
+                slot.Config.Url == null || !AppRegistry.TryLoopbackUrl(slot.Config.Url.OriginalString, out url, !slot.Config.HasExe)) return;
             try
             {
-                using (Process.Start(new ProcessStartInfo(url.AbsoluteUri) { UseShellExecute = true })) { }
+                openBrowser(url);
             }
             catch (Win32Exception) { slot.Log.Add("Could not open the browser."); }
         });
+    }
+
+    internal void OpenDiscoveredUrl(LocalAiPreset preset)
+    {
+        Queue(delegate
+        {
+            Uri url;
+            if (preset == null || !AppRegistry.TryLoopbackUrl(preset.Url, out url, true) || url.Port != preset.Port) return;
+            try { openBrowser(url); }
+            catch (Win32Exception) { Notice = "Could not open the browser."; }
+        });
+    }
+
+    private static void OpenBrowser(Uri url)
+    {
+        using (Process.Start(new ProcessStartInfo(url.AbsoluteUri) { UseShellExecute = true })) { }
     }
 
     internal void RefreshExternalStates()
@@ -1880,17 +2167,28 @@ internal sealed class AppSupervisor : IDisposable
     private void RefreshPorts()
     {
         var idle = slots.Where(slot => slot.Child == null && slot.Config.Port > 0).ToArray();
-        var owners = Listener.FindPortPids(idle.Select(slot => slot.Config.Port));
+        var ports = idle.Select(slot => slot.Config.Port).Concat(LocalAiCatalog.Presets.Select(preset => preset.Port)).Distinct();
+        var scan = scanPorts(ports);
         foreach (Slot slot in idle)
         {
+            var owners = slot.Config.HasExe ? scan.All : slot.Config.Url.Host == "localhost" ? scan.Localhost : scan.IPv4;
             int pid;
             if (owners.TryGetValue(slot.Config.Port, out pid)) UpdateListener(slot, pid);
             else if (slot.State == AppState.External || slot.State == AppState.Occupied) Reset(slot);
         }
+        presetOwners = scan.IPv4;
     }
 
     private void UpdateListener(Slot slot, int pid)
     {
+        if (!slot.Config.HasExe)
+        {
+            slot.State = AppState.External;
+            slot.Pid = 0;
+            slot.StartedAt = default(DateTime);
+            slot.Error = "";
+            return;
+        }
         DateTime started = default(DateTime);
         if (pid > 4 && pid != ownPid)
         {
@@ -1937,7 +2235,15 @@ internal sealed class AppSupervisor : IDisposable
     private void ApplyNext(Slot slot)
     {
         if (slot.NextConfig == null) slots.Remove(slot);
-        else slot.Config = slot.NextConfig;
+        else
+        {
+            if (slot.Config.HasExe != slot.NextConfig.HasExe)
+            {
+                Reset(slot);
+                slot.ExitCode = null;
+            }
+            slot.Config = slot.NextConfig;
+        }
     }
 
     private Slot Find(string id) { return slots.Find(slot => slot.Config.Id == id); }
@@ -2987,6 +3293,12 @@ internal sealed class Popup : Form
     private ServerReading server = new ServerReading(ServerMode.Off, 0, "");
     private DateTimeOffset now;
     private AppReading[] appReadings = new AppReading[0];
+    private AppDockSnapshot dockSnapshot;
+    private DiscoveredApp[] discoveredApps = new DiscoveredApp[0];
+    private int[] livePresetPorts = new int[0];
+    private string supervisorNotice = "";
+    private bool addingApp;
+    private int presetScroll;
 
     private sealed class HitTarget
     {
@@ -3122,6 +3434,7 @@ internal sealed class Popup : Form
     internal void SelectTab(PopupTab tab)
     {
         ActiveTab = tab;
+        if (tab != PopupTab.Apps) addingApp = false;
         focused = "tab:" + (int)tab;
         if (tab == PopupTab.Logs) RenderLogs();
         LayoutConsole();
@@ -3139,9 +3452,13 @@ internal sealed class Popup : Form
     private void RenderApps()
     {
         if (supervisor == null) return;
-        var readings = supervisor.Readings;
-        if (ReferenceEquals(appReadings, readings)) return;
-        appReadings = readings;
+        var current = supervisor.DockSnapshot;
+        if (ReferenceEquals(dockSnapshot, current)) return;
+        dockSnapshot = current;
+        appReadings = current.Readings;
+        discoveredApps = current.Discovered;
+        livePresetPorts = current.LivePresetPorts;
+        supervisorNotice = current.Notice;
         long generation = appReadings.Length == 0 ? -1 : appReadings[0].Generation;
         if (generation != iconGeneration)
         {
@@ -3331,6 +3648,8 @@ internal sealed class Popup : Form
 
     internal void ShowPopover(Rectangle area)
     {
+        addingApp = false;
+        presetScroll = 0;
         if (!Visible || closing)
         {
             appScroll = 0;
@@ -3687,8 +4006,39 @@ internal sealed class Popup : Form
 
     private int AppScrollLimit(Rectangle view)
     {
-        int rows = (appReadings.Length + Columns) / Columns;
+        if (addingApp)
+            return Math.Max(0, LocalAiCatalog.Presets.Length * PresetRowHeight(view) - PresetList(view).Height);
+        int rows = (appReadings.Length + discoveredApps.Length + Columns) / Columns;
         return Math.Max(0, rows * AppRowHeight(view) - view.Height);
+    }
+
+    private int PresetRowHeight(Rectangle view) { return Scale(view.Height < Scale(140) ? 32 : 42); }
+
+    private int PresetHeaderHeight(Rectangle view)
+    {
+        return Math.Min(Scale(view.Height < Scale(140) ? 20 : 26), view.Height / 3);
+    }
+
+    private Rectangle PresetList(Rectangle view)
+    {
+        int header = PresetHeaderHeight(view);
+        return new Rectangle(view.X, view.Y + header, view.Width, view.Height - header);
+    }
+
+    private void ToggleAddApp()
+    {
+        addingApp = !addingApp;
+        presetScroll = 0;
+        pressed = null;
+        Invalidate();
+    }
+
+    private void CloseAddApp()
+    {
+        addingApp = false;
+        focused = "add-app";
+        pressed = null;
+        Invalidate();
     }
 
     private void DrawApps(Graphics g, Rectangle body, Rectangle footer)
@@ -3696,6 +4046,28 @@ internal sealed class Popup : Form
         Glass.Fill(g, body, Scale(16), DockSurface);
         Glass.Stroke(g, Inset(body, 1, 1), Scale(16), DockEdge);
         Specular(g, body, Scale(15));
+        if (addingApp) DrawAddPresetPicker(g, body, footer);
+        else DrawDockGrid(g, body);
+
+        int gap = Math.Min(Scale(4), footer.Width / 40);
+        int addW = Math.Min(Scale(86), footer.Width * 2 / 5);
+        int reloadW = Math.Min(Scale(62), footer.Width / 4);
+        int quitW = Math.Min(Scale(55), Math.Max(0, footer.Width - addW - reloadW - gap));
+        Pill(g, "add-app", "+ Add App", new Rectangle(footer.X, footer.Y, addW, footer.Height),
+            supervisor == null ? (Action)null : ToggleAddApp, addingApp);
+        int reloadX = footer.X + addW + gap;
+        Pill(g, "reload", "Reload", new Rectangle(reloadX, footer.Y, reloadW, footer.Height),
+            supervisor == null ? (Action)null : supervisor.Reload);
+        Pill(g, "quit", "Quit", new Rectangle(footer.Right - quitW, footer.Y, quitW, footer.Height), quitTray);
+        string notice = server.Notice.Length != 0 || supervisor == null ? server.Notice : supervisorNotice;
+        var noticeArea = Inset(new Rectangle(reloadX + reloadW, footer.Y,
+            Math.Max(0, footer.Right - quitW - reloadX - reloadW), footer.Height), Scale(7), 0);
+        if (noticeArea.Width >= Scale(48))
+            DrawText(g, notice, smallFont, noticeArea, Theme.Amber, TextFormatFlags.HorizontalCenter);
+    }
+
+    private void DrawDockGrid(Graphics g, Rectangle body)
+    {
         var view = DockViewport(body);
         int maxScroll = AppScrollLimit(view);
         appScroll = Math.Min(appScroll, maxScroll);
@@ -3705,25 +4077,142 @@ internal sealed class Popup : Form
         g.SetClip(view, CombineMode.Intersect);
         DrawAppTile(g, view, 0, rowHeight, null);
         for (int i = 0; i < appReadings.Length; i++) DrawAppTile(g, view, i + 1, rowHeight, appReadings[i]);
+        for (int i = 0; i < discoveredApps.Length; i++)
+            DrawDiscoveredTile(g, view, appReadings.Length + i + 1, rowHeight, discoveredApps[i]);
         g.Restore(clip);
         DrawScrollBar(g, body, view, appScroll, maxScroll);
+    }
 
-        int reloadW = Math.Min(Scale(103), footer.Width / 2);
-        int quitW = Math.Min(Scale(55), footer.Width - reloadW);
-        Pill(g, "reload", "Reload apps", new Rectangle(footer.X, footer.Y, reloadW, footer.Height),
-            supervisor == null ? (Action)null : supervisor.Reload);
-        Pill(g, "quit", "Quit", new Rectangle(footer.Right - quitW, footer.Y, quitW, footer.Height), quitTray);
-        string notice = server.Notice.Length != 0 || supervisor == null ? server.Notice : supervisor.Notice;
-        DrawText(g, notice, smallFont, Inset(new Rectangle(footer.X + reloadW, footer.Y,
-            footer.Width - reloadW - quitW, footer.Height), Scale(7), 0), Theme.Amber, TextFormatFlags.HorizontalCenter);
+    private void DrawAddPresetPicker(Graphics g, Rectangle body, Rectangle footer)
+    {
+        var view = DockViewport(body);
+        var header = new Rectangle(view.X, view.Y, view.Width, PresetHeaderHeight(view));
+        int doneW = Math.Min(Scale(52), header.Width / 3);
+        DrawText(g, "Local AI Presets", boldFont, new Rectangle(header.X + Scale(4), header.Y,
+            header.Width - doneW - Scale(8), header.Height), Theme.Primary);
+        Pill(g, "add-app-done", "Done", new Rectangle(header.Right - doneW, header.Y, doneW,
+            Math.Max(0, header.Height - Scale(2))), CloseAddApp, font: smallFont);
+
+        var list = PresetList(view);
+        int maxScroll = AppScrollLimit(view);
+        presetScroll = Math.Min(presetScroll, maxScroll);
+        int rowHeight = PresetRowHeight(view);
+        bool compact = view.Height < Scale(140);
+        if (maxScroll > 0) list.Width = Math.Max(0, list.Width - Scale(7));
+        var clip = g.Save();
+        g.SetClip(list, CombineMode.Intersect);
+        for (int i = 0; i < LocalAiCatalog.Presets.Length; i++)
+        {
+            var row = new Rectangle(list.X, list.Y + i * rowHeight - presetScroll, list.Width, rowHeight);
+            if (row.IntersectsWith(list)) DrawPresetRow(g, list, row, LocalAiCatalog.Presets[i], compact);
+        }
+        g.Restore(clip);
+        DrawScrollBar(g, body, list, presetScroll, maxScroll);
+    }
+
+    private void DrawPresetRow(Graphics g, Rectangle list, Rectangle row, LocalAiPreset preset, bool compact)
+    {
+        var card = Inset(row, 0, Scale(compact ? 1 : 2));
+        bool hover = Rectangle.Intersect(list, card).Contains(pointer);
+        Glass.Fill(g, card, Scale(10), hover ? TileHover : Glass.Card);
+        Glass.Stroke(g, Inset(card, 1, 1), Scale(10), DockEdge);
+
+        bool live = Array.IndexOf(livePresetPorts, preset.Port) >= 0;
+        DrawDot(g, card.X + Scale(12), card.Y + card.Height / 2, live ? Theme.Green : Theme.Slate, live);
+
+        int pillW = Math.Min(Scale(52), card.Width / 4);
+        int pillH = Math.Min(Scale(22), Math.Max(0, card.Height - Scale(4)));
+        var button = new Rectangle(card.Right - pillW - Scale(6), card.Y + (card.Height - pillH) / 2, pillW, pillH);
+        int textX = card.X + Scale(24), textW = Math.Max(0, button.Left - Scale(6) - textX), half = card.Height / 2;
+        DrawText(g, preset.Name, boldFont, new Rectangle(textX, card.Y, textW, half), Theme.Primary);
+        var subtitle = new Rectangle(textX, card.Y + half, textW, card.Height - half);
+        DrawText(g, preset.Subtitle, smallFont, subtitle, Theme.Muted);
+        if (live)
+        {
+            int used = TextRenderer.MeasureText(preset.Subtitle, smallFont, Size.Empty, TextFormatFlags.NoPadding).Width;
+            int needed = TextRenderer.MeasureText(" · Live", smallFont, Size.Empty, TextFormatFlags.NoPadding).Width;
+            if (used + needed <= textW)
+                DrawText(g, " · Live", smallFont, new Rectangle(textX + used, subtitle.Y, needed, subtitle.Height), Theme.Green);
+        }
+
+        bool added = appReadings.Any(app => !app.Removed &&
+            (app.Config.Id == preset.Id || app.Config.Port == preset.Port));
+        if (added) Pill(g, "preset-added:" + preset.Id, "Added", button, null, fill: false, font: smallFont, clip: list);
+        else if (appReadings.Count(app => !app.Removed) >= 12)
+            Pill(g, "preset-full:" + preset.Id, "Full", button, null, fill: false, font: smallFont, clip: list);
+        else
+        {
+            string id = preset.Id;
+            Pill(g, "preset-add:" + id, "+ Add", button, () => supervisor.AddPreset(id), true, font: smallFont, clip: list);
+        }
+    }
+
+    private void DrawDiscoveredTile(Graphics g, Rectangle view, int index, int rowHeight, DiscoveredApp discovered)
+    {
+        bool dense;
+        var tile = TileBounds(view, index, rowHeight, out dense);
+        var clipped = Rectangle.Intersect(view, tile);
+        if (clipped.IsEmpty || clipped.Width <= 0 || clipped.Height <= 0) return;
+
+        LocalAiPreset preset = discovered.Preset;
+        bool hover = clipped.Contains(pointer);
+        Glass.Fill(g, tile, Scale(13), hover ? TileHover : Glass.Card);
+        using (var path = Glass.Rounded(Inset(tile, 1, 1), Scale(13)))
+        using (var pen = new Pen(Color.FromArgb(hover ? 140 : 88, Theme.Green)))
+        {
+            pen.DashStyle = DashStyle.Dash;
+            g.DrawPath(pen, path);
+        }
+
+        bool compact = rowHeight < Scale(146) || tile.Width < Scale(74);
+        int size = Math.Min(Math.Max(0, tile.Width - Scale(8)), Scale(dense ? 22 : compact ? 39 : 64));
+        int center = tile.Left + tile.Width / 2;
+        int iconTop = tile.Top + Scale(dense ? 3 : compact ? 5 : 8);
+        if (size > 0)
+            DrawMonogram(g, new Rectangle(center - size / 2, iconTop - (hover ? Scale(dense ? 1 : 2) : 0), size, size),
+                preset.Name, IconAccents[(index - 1) % IconAccents.Length]);
+        DrawDot(g, center, iconTop + size + Scale(dense ? 3 : compact ? 5 : 8), Theme.Green, true, dense ? 2 : 3);
+
+        int nameTop = iconTop + size + Scale(dense ? 6 : compact ? 9 : 11);
+        int nameHeight = Scale(dense ? 12 : compact ? 15 : 18);
+        int statusHeight = Scale(dense ? 9 : compact ? 14 : 15);
+        var label = Inset(tile, Scale(dense ? 1 : 4), 0);
+        Font statusFont = dense ? chipFont : smallFont;
+        string status = ":" + preset.Port + " · Detected";
+        if (TextRenderer.MeasureText(status, statusFont, Size.Empty, TextFormatFlags.NoPadding).Width > label.Width)
+            status = ":" + preset.Port;
+        DrawText(g, preset.Name, dense ? smallFont : boldFont, new Rectangle(label.X, nameTop, label.Width, nameHeight),
+            Theme.Primary, TextFormatFlags.HorizontalCenter);
+        DrawText(g, status, statusFont, new Rectangle(label.X, nameTop + nameHeight, label.Width, statusHeight),
+            Theme.Green, TextFormatFlags.HorizontalCenter);
+
+        // Dense pills stay under Pill's 30px text-inset threshold so "Open" and "+ Add" are not ellipsized.
+        int actionWidth = Math.Min(dense ? Scale(30) - 1 : Scale(44), Math.Max(0, (tile.Width - Scale(dense ? 2 : 9)) / 2));
+        int actionGap = Scale(dense ? 2 : 4);
+        int actionX = center - (actionWidth * 2 + actionGap) / 2;
+        int actionHeight = Scale(dense ? 13 : compact ? 18 : 22);
+        int actionY = tile.Bottom - actionHeight - Scale(dense ? 2 : compact ? 3 : 8);
+        TileAction(g, view, "discovered-open:" + preset.Id, "Open",
+            new Rectangle(actionX, actionY, actionWidth, actionHeight),
+            () => { Dismiss(); supervisor.OpenDiscoveredUrl(preset); }, dense);
+        bool full = appReadings.Count(app => !app.Removed) >= 12;
+        TileAction(g, view, (full ? "discovered-full:" : "discovered-add:") + preset.Id, full ? "Full" : "+ Add",
+            new Rectangle(actionX + actionWidth + actionGap, actionY, actionWidth, actionHeight),
+            full ? (Action)null : () => supervisor.AddPreset(preset.Id), dense);
+    }
+
+    private Rectangle TileBounds(Rectangle view, int index, int rowHeight, out bool dense)
+    {
+        int rowY = view.Y + index / Columns * rowHeight - appScroll;
+        var row = new Rectangle(view.X, rowY, view.Width, rowHeight);
+        dense = rowHeight == Scale(69);
+        return Inset(Segment(row, index % Columns, Columns), Scale(3), Scale(dense ? 1 : 3));
     }
 
     private void DrawAppTile(Graphics g, Rectangle view, int index, int rowHeight, AppReading app)
     {
-        int rowY = view.Y + index / Columns * rowHeight - appScroll;
-        var row = new Rectangle(view.X, rowY, view.Width, rowHeight);
-        bool dense = rowHeight == Scale(69);
-        var tile = Inset(Segment(row, index % Columns, Columns), Scale(3), Scale(dense ? 1 : 3));
+        bool dense;
+        var tile = TileBounds(view, index, rowHeight, out dense);
         var clipped = Rectangle.Intersect(view, tile);
         if (clipped.IsEmpty || clipped.Width <= 0 || clipped.Height <= 0) return;
 
@@ -3822,6 +4311,11 @@ internal sealed class Popup : Form
             g.Restore(clip);
             return;
         }
+        DrawMonogram(g, area, config.Name, accent);
+    }
+
+    private void DrawMonogram(Graphics g, Rectangle area, string name, Color accent)
+    {
         using (var path = Squircle(area))
         using (var brush = new LinearGradientBrush(area, Color.FromArgb(accent.R / 4, accent.G / 4, accent.B / 4),
             DockSurface, LinearGradientMode.Vertical))
@@ -3831,8 +4325,8 @@ internal sealed class Popup : Form
             g.DrawPath(pen, path);
         }
         Specular(g, area, area.Width / 4);
-        string[] words = config.Name.Split(new[] { ' ', '-', '_' }, StringSplitOptions.RemoveEmptyEntries);
-        string letters = words.Length >= 2 ? FirstLetters(words[0], 1) + FirstLetters(words[1], 1) : FirstLetters(config.Name, 2);
+        string[] words = name.Split(new[] { ' ', '-', '_' }, StringSplitOptions.RemoveEmptyEntries);
+        string letters = words.Length >= 2 ? FirstLetters(words[0], 1) + FirstLetters(words[1], 1) : FirstLetters(name, 2);
         DrawText(g, letters.ToUpperInvariant(), area.Width < Scale(48) ? boldFont : monogramFont, area,
             accent, TextFormatFlags.HorizontalCenter);
     }
@@ -4083,7 +4577,13 @@ internal sealed class Popup : Form
 
     private void ScrollBody(Rectangle body, int steps)
     {
-        if (ActiveTab == PopupTab.Apps)
+        if (ActiveTab == PopupTab.Apps && addingApp)
+        {
+            var view = DockViewport(body);
+            int step = Math.Max(1, Math.Min(PresetRowHeight(view), PresetList(view).Height));
+            presetScroll = Math.Max(0, Math.Min(AppScrollLimit(view), presetScroll + steps * step));
+        }
+        else if (ActiveTab == PopupTab.Apps)
         {
             var view = DockViewport(body);
             int row = AppRowHeight(view);
@@ -4151,6 +4651,11 @@ internal sealed class Popup : Form
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
     {
+        if (keyData == Keys.Escape && ActiveTab == PopupTab.Apps && addingApp)
+        {
+            CloseAddApp();
+            return true;
+        }
         if (keyData == Keys.Escape)
         {
             Dismiss();
@@ -5435,6 +5940,9 @@ internal static class SelfTest
             CheckAppRegistry(serializer);
             passed.Add("app-registry");
 
+            CheckLocalAiPresets(serializer);
+            passed.Add("local-ai-presets");
+
             CheckAppJob();
             passed.Add("app-job");
 
@@ -6054,6 +6562,244 @@ internal static class SelfTest
         }
     }
 
+    private static void CheckLocalAiPresets(JavaScriptSerializer serializer)
+    {
+        var presets = LocalAiCatalog.Presets;
+        Check(presets.Select(preset => preset.Id).SequenceEqual(new[] { "ollama", "lm-studio", "comfyui", "everyweeb", "subloom" }) &&
+            presets.Select(preset => preset.Name).SequenceEqual(new[] { "Ollama", "LM Studio", "ComfyUI", "Everyweeb", "SubLoom" }) &&
+            presets.Select(preset => preset.Subtitle).SequenceEqual(new[] { ":11434 · Local LLM", ":1234 · LLM server",
+                ":8188 · Image studio", ":8765 · Local AI UI", ":8766 · Subtitle studio" }) &&
+            presets.Select(preset => preset.Port).SequenceEqual(new[] { 11434, 1234, 8188, 8765, 8766 }), "preset catalog order and metadata");
+        foreach (var preset in presets)
+        {
+            Uri url;
+            Check(preset == LocalAiCatalog.Find(preset.Id) && preset.Url == "http://127.0.0.1:" + preset.Port + "/" &&
+                AppRegistry.TryLoopbackUrl(preset.Url, out url, true) && url.Port == preset.Port, "preset loopback URL");
+        }
+        Check(LocalAiCatalog.Find("unknown") == null, "unknown preset");
+        CheckLocalAiListenerAddresses();
+
+        string repo = Path.Combine(Path.GetTempPath(), "relaydock-presets-test-" + Guid.NewGuid().ToString("N"));
+        string file = Path.Combine(repo, @"visual-office\office-apps.json");
+        string temp = file + ".tmp";
+        var ollama = presets[0];
+        try
+        {
+            string notice;
+            Check(!AppRegistry.AddPreset(repo, null, serializer, out notice) && !File.Exists(file), "reject null preset");
+            Check(AppRegistry.AddPreset(repo, ollama, serializer, out notice) && notice == "Added Ollama (:11434)." &&
+                !File.Exists(temp), "create atomic preset registry");
+            AppConfig app = AppRegistry.Load(repo, serializer).Apps.Single();
+            Check(app.Id == ollama.Id && !app.HasExe && app.Exe == null && app.Cwd == null && app.Args.Length == 0 &&
+                app.Port == ollama.Port && app.Url.AbsoluteUri == ollama.Url, "load monitor-only registry entry");
+            var stored = Json.Map(Json.ArrayOf(Json.Map(serializer.DeserializeObject(File.ReadAllText(file))), "apps").Single());
+            Check(stored.Keys.OrderBy(key => key).SequenceEqual(new[] { "id", "name", "port", "subtitle", "url" }),
+                "preset persistence contains public metadata only");
+
+            const string monitor = @"{""id"":""monitor-fixture"",""name"":""Monitor""";
+            const string portField = @",""port"":5100";
+            const string urlField = @",""url"":""http://localhost:5100/""";
+            Func<string, AppRegistry> load = fields =>
+            {
+                File.WriteAllText(file, "{\"apps\":[" + monitor + fields + "}]}");
+                return AppRegistry.Load(repo, serializer);
+            };
+            Check(!load(portField + urlField).Apps.Single().HasExe, "localhost monitor URL accepted");
+            foreach (string fields in new[] { portField, urlField, @",""port"":1023" + urlField,
+                @",""port"":65536" + urlField, @",""port"":""5100""" + urlField,
+                portField + @",""url"":""http://example.com:5100/""", portField + @",""url"":""http://localhost:5101/""",
+                portField + @",""url"":""http://localhost:5100/path""", portField + urlField + @",""exe"":""""",
+                portField + urlField + @",""exe"":null", portField + urlField + @",""cwd"":""C:\\Tools""",
+                portField + urlField + @",""cwd"":null", portField + urlField + @",""args"":[]",
+                portField + urlField + @",""exe"":""C:\\Tools\\fixture.exe"",""args"":null" })
+                Check(load(fields).Apps.Count == 0, "invalid monitor or managed declaration rejected");
+
+            const string managed = @"{""id"":""managed-fixture"", ""name"":""Managed"", ""exe"":""C:\\Tools\\fixture.exe"",""args"":[""--example""]}";
+            const string original = "{\"apps\":[" + managed + "  ], \"$comment\":\"Original · comment\", \"extra\":{\"keep\":true}}";
+            File.WriteAllText(file, original, new UTF8Encoding(true));
+            Check(AppRegistry.AddPreset(repo, ollama, serializer, out notice) && !File.Exists(temp), "append to existing registry");
+            byte[] updated = File.ReadAllBytes(file);
+            var loaded = AppRegistry.Load(repo, serializer);
+            Check(updated[0] == '{' && Encoding.UTF8.GetString(updated).Contains(managed) &&
+                Encoding.UTF8.GetString(updated).Contains("\"$comment\":\"Original · comment\", \"extra\":{\"keep\":true}") &&
+                loaded.Apps.Count == 2 && loaded.Apps[0].HasExe && loaded.Apps[0].Args.Single() == "--example" &&
+                loaded.Apps[1].Id == ollama.Id && !loaded.Apps[1].HasExe, "preserve entries and comments with no BOM");
+
+            foreach (string existing in new[] { monitor.Replace("monitor-fixture", "ollama") + portField + urlField,
+                monitor + @",""port"":11434,""url"":""http://localhost:11434/""" })
+            {
+                string duplicate = "{\"apps\":[" + existing + "}]}";
+                File.WriteAllText(file, duplicate);
+                Check(!AppRegistry.AddPreset(repo, ollama, serializer, out notice) &&
+                    notice == "Ollama is already in office-apps.json." && File.ReadAllText(file) == duplicate &&
+                    !File.Exists(temp), "duplicate by id or port preserves registry");
+            }
+
+            string full = serializer.Serialize(new { apps = Enumerable.Range(0, 12).Select(i => new
+                { id = "fixture-" + i, name = "Fixture", exe = @"C:\Tools\fixture.exe" }).ToArray() });
+            File.WriteAllText(file, full);
+            Check(!AppRegistry.AddPreset(repo, ollama, serializer, out notice) && notice == "App dock limit (12) reached." &&
+                File.ReadAllText(file) == full && !File.Exists(temp), "12-app cap preserves registry");
+
+            foreach (string invalid in new[] { "{", "{apps:[]}", "{\"apps\":[],}", "{\"apps\":{}}",
+                "{\"apps\":[],\"\\u0061pps\":[]}", "{\"apps\":[]}" + new string(' ', 256 * 1024) })
+            {
+                File.WriteAllText(file, invalid);
+                Check(!AppRegistry.AddPreset(repo, ollama, serializer, out notice) && notice == "Could not read office-apps.json." &&
+                    File.ReadAllText(file) == invalid && !File.Exists(temp), "malformed registry fails closed");
+            }
+            File.WriteAllText(file, "{\"apps\":[]}");
+            using (var held = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.None))
+                Check(!AppRegistry.AddPreset(repo, ollama, serializer, out notice) && notice == "Could not read office-apps.json." &&
+                    !File.Exists(temp), "unreadable registry fails closed");
+            using (var held = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read))
+                Check(!AppRegistry.AddPreset(repo, ollama, serializer, out notice) && notice == "Could not write office-apps.json." &&
+                    !File.Exists(temp), "failed atomic replacement cleans up temporary file");
+            Check(File.ReadAllText(file) == "{\"apps\":[]}", "locked registry stays intact");
+
+            const string externalEdit = "{\"apps\":[],\"$comment\":\"external edit\"}";
+            using (var writer = new FileStream(file, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
+            {
+                byte[] edit = Encoding.UTF8.GetBytes(externalEdit);
+                writer.Write(edit, 0, edit.Length);
+                writer.Flush(true);
+                Check(!AppRegistry.AddPreset(repo, ollama, serializer, out notice) && notice == "Could not write office-apps.json." &&
+                    !File.Exists(temp), "add refuses a concurrent writer that permits replacing the file");
+            }
+            Check(File.ReadAllText(file) == externalEdit, "concurrent writer's registry stays intact");
+            Check(!AppRegistry.CreateRegistry(file, Encoding.UTF8.GetBytes("{\"apps\":[]}")) &&
+                File.ReadAllText(file) == externalEdit && !File.Exists(temp), "another creator wins registry publication");
+
+            File.WriteAllText(file, "{\"apps\":[" + monitor.Replace("monitor-fixture", "ollama") + portField + urlField + "}," +
+                monitor + @",""port"":8188,""url"":""http://localhost:8188/""}]}");
+            CheckLocalAiSupervisor(repo);
+        }
+        finally { if (Directory.Exists(repo)) Directory.Delete(repo, true); }
+    }
+
+    private static void CheckLocalAiListenerAddresses()
+    {
+        Func<string, Listener.BindAddress> classify = text =>
+        {
+            byte[] bytes = IPAddress.Parse(text).GetAddressBytes();
+            return bytes.Length == 4 ? Listener.ClassifyAddress(true, BitConverter.ToInt32(bytes, 0), 0)
+                : Listener.ClassifyAddress(false, BitConverter.ToInt64(bytes, 0), BitConverter.ToInt64(bytes, 8));
+        };
+        Check(classify("127.0.0.1") == Listener.BindAddress.IPv4Loopback &&
+            classify("0.0.0.0") == Listener.BindAddress.IPv4Wildcard &&
+            classify("::ffff:127.0.0.1") == Listener.BindAddress.IPv4Mapped &&
+            classify("::ffff:0.0.0.0") == Listener.BindAddress.IPv4Mapped &&
+            classify("::1") == Listener.BindAddress.IPv6Loopback && classify("::") == Listener.BindAddress.IPv6Wildcard &&
+            classify("192.0.2.1") == Listener.BindAddress.Other && classify("::ffff:192.0.2.1") == Listener.BindAddress.Other &&
+            classify("2001:db8::1") == Listener.BindAddress.Other, "classify loopback, wildcard, and other bind addresses");
+
+        var v4 = new TcpListener(IPAddress.Loopback, 0);
+        var v6 = Socket.OSSupportsIPv6 ? new TcpListener(IPAddress.IPv6Loopback, 0) : null;
+        try
+        {
+            v4.Start();
+            int v4Port = ((IPEndPoint)v4.LocalEndpoint).Port;
+            var ports = new List<int> { v4Port };
+            if (v6 != null)
+            {
+                v6.Start();
+                ports.Add(((IPEndPoint)v6.LocalEndpoint).Port);
+            }
+            var scan = Listener.ScanPorts(ports);
+            Check(scan.All.ContainsKey(v4Port) && scan.IPv4.ContainsKey(v4Port) && scan.Localhost.ContainsKey(v4Port),
+                "IPv4 loopback listener is reachable for a preset and localhost");
+            if (v6 != null)
+            {
+                int v6Port = ports[1];
+                Check(v6Port != v4Port && scan.All.ContainsKey(v6Port) && !scan.IPv4.ContainsKey(v6Port) &&
+                    scan.Localhost.ContainsKey(v6Port), "IPv6-only listener occupies the port and is reachable only via localhost");
+            }
+        }
+        finally
+        {
+            v4.Stop();
+            if (v6 != null) v6.Stop();
+        }
+    }
+
+    private static void CheckLocalAiSupervisor(string repo)
+    {
+        var owners = new ConcurrentDictionary<int, int>();
+        owners[11434] = owners[1234] = owners[8188] = int.MaxValue;
+        owners[8765] = 0;
+        var scans = new ConcurrentQueue<int[]>();
+        var opened = new ConcurrentQueue<string>();
+        using (var adding = new ManualResetEventSlim())
+        using (var finishScan = new ManualResetEventSlim())
+        using (var supervisor = new AppSupervisor(repo, ports =>
+        {
+            int[] requested = ports.ToArray();
+            scans.Enqueue(requested);
+            if (scans.Count == 2)
+            {
+                adding.Set();
+                if (!finishScan.Wait(5000)) throw new TimeoutException();
+            }
+            var scan = new Listener.PortScan();
+            foreach (var pair in owners.Where(pair => requested.Contains(pair.Key)))
+                scan.Add(pair.Key, pair.Value, Listener.BindAddress.IPv4Loopback);
+            scan.Add(8766, int.MaxValue, Listener.BindAddress.IPv6Loopback);
+            return scan;
+        }, url => opened.Enqueue(url.AbsoluteUri)))
+        {
+            Action<Action> publish = command =>
+            {
+                var previous = supervisor.DockSnapshot;
+                command();
+                Check(SpinWait.SpinUntil(() => supervisor.DockSnapshot != previous, 5000), "supervisor command published");
+            };
+            Check(SpinWait.SpinUntil(() => supervisor.DockSnapshot.Readings.Length == 2, 5000), "initial preset scan published");
+            var snapshot = supervisor.DockSnapshot;
+            Check(scans.Single().OrderBy(port => port).SequenceEqual(new[] { 1234, 5100, 8188, 8765, 8766, 11434 }) &&
+                snapshot.LivePresetPorts.SequenceEqual(new[] { 11434, 1234, 8188, 8765 }) &&
+                snapshot.Discovered.Select(app => app.Preset.Id).SequenceEqual(new[] { "lm-studio", "everyweeb" }) &&
+                snapshot.Discovered.All(app => app.IsLive) && snapshot.Discovered[0].Pid == int.MaxValue &&
+                snapshot.Discovered[1].Pid == 0, "one scan detects live ports and excludes configured ids or ports");
+            var monitor = snapshot.Readings.Single(app => app.Config.Port == 8188);
+            Check(monitor.State == AppState.External && monitor.IsOn && !monitor.CanToggle && monitor.Pid == 0 &&
+                monitor.StartedAt == default(DateTime), "live monitor is openable with no process identity");
+            publish(() => supervisor.OpenUrl(monitor));
+            publish(() => supervisor.OpenDiscoveredUrl(new LocalAiPreset("invalid", "Invalid", "", 1234, "http://example.com:1234/")));
+            publish(() => supervisor.OpenDiscoveredUrl(snapshot.Discovered[0].Preset));
+            Check(opened.SequenceEqual(new[] { "http://localhost:8188/", "http://127.0.0.1:1234/" }), "only valid loopback URLs open");
+            publish(() => supervisor.Start(monitor.Config.Id, monitor.Generation));
+            publish(() => supervisor.Stop(monitor));
+            Check(monitor.Log.SnapshotText().Contains("Monitor-only preset; start this app externally.") &&
+                supervisor.Readings.Single(app => app.Config.Port == 8188).State == AppState.External && scans.Count == 1,
+                "starting and stopping a live monitor leave its state alone");
+
+            var beforeAdd = supervisor.DockSnapshot;
+            supervisor.AddPreset("lm-studio");
+            try
+            {
+                Check(adding.Wait(5000) && supervisor.DockSnapshot == beforeAdd, "no partial publication during add reload");
+            }
+            finally { finishScan.Set(); }
+            Check(SpinWait.SpinUntil(() => supervisor.DockSnapshot != beforeAdd, 5000), "preset add published");
+            snapshot = supervisor.DockSnapshot;
+            var added = snapshot.Readings.Single(app => app.Config.Id == "lm-studio");
+            Check(added.Generation == monitor.Generation + 1 && added.State == AppState.External && !added.CanToggle &&
+                snapshot.Discovered.Single().Preset.Id == "everyweeb" && snapshot.LivePresetPorts.Contains(1234) &&
+                snapshot.Notice == "Added LM Studio (:1234)." && scans.Count == 2, "add moves preset into readings in one publication");
+
+            int ignored;
+            owners.TryRemove(8188, out ignored);
+            publish(supervisor.RefreshExternalStates);
+            monitor = supervisor.Readings.Single(app => app.Config.Port == 8188);
+            Check(!supervisor.LivePresetPorts.Contains(8188) && monitor.State == AppState.Stopped && !monitor.IsOn &&
+                !monitor.CanToggle, "quiet monitor returns to stopped");
+            publish(() => supervisor.Start(monitor.Config.Id, monitor.Generation));
+            publish(() => supervisor.OpenUrl(monitor));
+            Check(supervisor.Readings.Single(app => app.Config.Port == 8188).State == AppState.Stopped && opened.Count == 2 &&
+                scans.Count == 3, "quiet monitor cannot spawn or open a URL");
+        }
+    }
+
     private static void CheckAppJob()
     {
         Check(LogBuffer.Sanitize(@"open C:\Users\alice\secret.txt") == @"open C:\Users\[user]\secret.txt", "user path masked");
@@ -6365,6 +7111,145 @@ internal static class SelfTest
             Check(PreprocessPopupKey(popup, Keys.Escape) && !popup.Pinned && (popup.IsClosing || !popup.Visible),
                 "Escape dismisses a pinned popup");
         }
+        CheckGlassPopupLocalAi();
+    }
+
+    private static void CheckGlassPopupLocalAi()
+    {
+        string repo = Path.Combine(Path.GetTempPath(), "relaydock-dock-ui-test-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(repo, "visual-office"));
+            var owners = new Dictionary<int, int> { { 11434, int.MaxValue }, { 1234, int.MaxValue } };
+            var opened = new ConcurrentQueue<string>();
+            using (var supervisor = new AppSupervisor(repo, ports =>
+            {
+                var scan = new Listener.PortScan();
+                foreach (var pair in owners) scan.Add(pair.Key, pair.Value, Listener.BindAddress.IPv4Loopback);
+                return scan;
+            },
+                url => opened.Enqueue(url.AbsoluteUri)))
+            using (var popup = new Popup(delegate { }, delegate { }, delegate { }, delegate { }, supervisor))
+            {
+                Check(SpinWait.SpinUntil(() => supervisor.DockSnapshot.Discovered.Length == 2, 5000), "dock UI initial scan");
+                var log = new LogBuffer();
+                Action render = () => popup.Render(new ServerReading(ServerMode.Off, 0, ""),
+                    new TelemetryReading(null, false), DateTimeOffset.UtcNow, false, false, log);
+                var work = new Rectangle(0, 0, 1920, 1040);
+                Action show = () =>
+                {
+                    popup.ShowPopover(work);
+                    popup.Pinned = true;
+                };
+                show();
+                Size standard = popup.Size;
+                var compact = new Size(standard.Width * 320 / 520, standard.Height * 220 / 468);
+                var targetsField = typeof(Popup).GetField("targets", BindingFlags.Instance | BindingFlags.NonPublic);
+                var addingField = typeof(Popup).GetField("addingApp", BindingFlags.Instance | BindingFlags.NonPublic);
+                var scrollField = typeof(Popup).GetField("presetScroll", BindingFlags.Instance | BindingFlags.NonPublic);
+                Func<bool> adding = () => (bool)addingField.GetValue(popup);
+
+                // Paints the current size and returns every hit target, rejecting clipped or overlapping controls.
+                Func<Dictionary<string, Rectangle>> paint = () =>
+                {
+                    render();
+                    using (var bitmap = new Bitmap(popup.Width, popup.Height))
+                        popup.DrawToBitmap(bitmap, popup.ClientRectangle);
+                    var found = new Dictionary<string, Rectangle>(StringComparer.Ordinal);
+                    foreach (object hit in (System.Collections.IEnumerable)targetsField.GetValue(popup))
+                    {
+                        var key = (string)hit.GetType().GetField("Key", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(hit);
+                        var bounds = (Rectangle)hit.GetType().GetField("Bounds", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(hit);
+                        Check(popup.ClientRectangle.Contains(bounds), "dock control stays inside the popup: " + key);
+                        // A tile is deliberately underneath its own action pills.
+                        if (!key.StartsWith("tile:", StringComparison.Ordinal))
+                            Check(!found.Any(other => !other.Key.StartsWith("tile:", StringComparison.Ordinal) &&
+                                other.Value.IntersectsWith(bounds)), "dock controls do not overlap: " + key);
+                        found.Add(key, bounds);
+                    }
+                    return found;
+                };
+                Action<string> click = key =>
+                {
+                    Rectangle bounds;
+                    Check(paint().TryGetValue(key, out bounds), "dock control is registered: " + key);
+                    SendFormClick(popup, new Point(bounds.X + bounds.Width / 2, bounds.Y + bounds.Height / 2));
+                };
+                Func<string, bool> configured = id => SpinWait.SpinUntil(() =>
+                    supervisor.DockSnapshot.Readings.Any(app => app.Config.Id == id), 5000);
+
+                foreach (Size size in new[] { standard, compact })
+                {
+                    popup.Size = size;
+                    var grid = paint();
+                    Check(new[] { "add-app", "reload", "quit", "discovered-open:ollama", "discovered-add:ollama",
+                        "discovered-open:lm-studio", "discovered-add:lm-studio" }.All(grid.ContainsKey),
+                        "detected apps and footer controls paint at both sizes");
+                }
+
+                popup.Size = standard;
+                click("discovered-open:ollama");
+                Check(SpinWait.SpinUntil(() => opened.Count == 1, 5000) && opened.Single() == "http://127.0.0.1:11434/" &&
+                    !popup.Pinned, "detected Open dismisses and opens the loopback URL");
+                show();
+                click("discovered-add:lm-studio");
+                Check(configured("lm-studio") && !paint().ContainsKey("discovered-add:lm-studio"),
+                    "detected + Add moves the app into the dock");
+
+                click("add-app");
+                var picker = paint();
+                Check(adding() && picker.ContainsKey("add-app-done") && picker.ContainsKey("preset-add:ollama") &&
+                    picker.ContainsKey("preset-add:comfyui") && !picker.ContainsKey("preset-add:lm-studio") &&
+                    !picker.Keys.Any(key => key.StartsWith("tile:", StringComparison.Ordinal) ||
+                        key.StartsWith("discovered-", StringComparison.Ordinal)), "preset picker replaces the dock grid");
+                click("preset-add:comfyui");
+                Check(configured("comfyui") && !paint().ContainsKey("preset-add:comfyui") && adding(),
+                    "preset + Add adds the app and keeps the picker open");
+
+                popup.Size = compact;
+                Check(!paint().ContainsKey("preset-add:subloom") && (int)scrollField.GetValue(popup) == 0,
+                    "compact picker starts at the top");
+                for (int i = 0; i < 6; i++) PreprocessPopupKey(popup, Keys.PageDown);
+                Check((int)scrollField.GetValue(popup) > 0 && paint().ContainsKey("preset-add:subloom"),
+                    "PageDown reaches the last preset");
+                Native.SendMessage(popup.Handle, 0x0100, new IntPtr((int)Keys.PageUp), IntPtr.Zero);
+                Check(PreprocessPopupKey(popup, Keys.Tab) && PreprocessPopupKey(popup, Keys.Tab), "Tab cycles in the picker");
+
+                Check(PreprocessPopupKey(popup, Keys.Escape) && !adding() && popup.Visible && !popup.IsClosing && popup.Pinned,
+                    "Escape closes the picker before the popup");
+                click("add-app");
+                popup.SelectTab(PopupTab.Agents);
+                Check(!adding(), "leaving the Apps tab closes the picker");
+                popup.SelectTab(PopupTab.Apps);
+                click("add-app");
+                show();
+                Check(!adding() && (int)scrollField.GetValue(popup) == 0, "ShowPopover resets the picker");
+                popup.Size = standard;
+                click("add-app");
+                click("add-app-done");
+                Check(!adding() && paint().ContainsKey("discovered-add:ollama"), "Done returns to the dock grid");
+
+                File.WriteAllText(Path.Combine(repo, @"visual-office\office-apps.json"), Json.Serializer().Serialize(new
+                {
+                    apps = Enumerable.Range(0, 12).Select(i => new
+                        { id = "fixture-" + i, name = "Fixture " + i, exe = @"C:\Tools\fixture.exe" }).ToArray()
+                }));
+                supervisor.Reload();
+                Check(SpinWait.SpinUntil(() => supervisor.DockSnapshot.Readings.Length == 12, 5000), "full dock loaded");
+                paint();
+                for (int i = 0; i < 6; i++) PreprocessPopupKey(popup, Keys.PageDown);
+                var fullGrid = paint();
+                Check(fullGrid.ContainsKey("discovered-open:ollama") && fullGrid.ContainsKey("discovered-open:lm-studio") &&
+                    !fullGrid.Keys.Any(key => key.StartsWith("discovered-add:", StringComparison.Ordinal)),
+                    "visible detected tiles offer no add when the dock is full");
+                click("add-app");
+                Check(!paint().Keys.Any(key => key.StartsWith("preset-add:", StringComparison.Ordinal)),
+                    "a full dock offers no preset add");
+                popup.Size = compact;
+                paint();
+            }
+        }
+        finally { if (Directory.Exists(repo)) Directory.Delete(repo, true); }
     }
 
     private static bool PreprocessPopupKey(Popup popup, Keys key)
