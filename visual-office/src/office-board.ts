@@ -16,7 +16,7 @@ import { createNeonComposer } from "./neon-composer.ts";
 import { routeFor, searchForView, type OfficeView } from "./route.ts";
 import { activityTime } from "./claude-activity.ts";
 import { createEventFeed, eventId, focusIndex, freshEventIds, visibleEvents, type FeedEvent } from "./event-feed.ts";
-import { compactPrompt, gatePillEnabled, nextPendingGateProject, pendingGateProjects, sessionStartPrompt, workspacePath } from "./project-actions.ts";
+import { compactPrompt, estimateTokens, gatePillEnabled, nextPendingGateProject, pendingGateProjects, resumePackPrompt, workspacePath } from "./project-actions.ts";
 import { applyTheme, resolveTheme, savedTheme, saveTheme, searchForTheme, type Theme } from "./theme.ts";
 import { applyMotionOverride, resolveMotionOverride, savedMotionOverride, saveMotionOverride, searchForMotion } from "./motion-pref.ts";
 import { keepFocusVisible, resolveShortcut } from "./shortcuts.ts";
@@ -101,7 +101,7 @@ document.body.innerHTML = `
         <div class="board-section-heading"><h2 id="board-detail-title">Project details</h2></div>
         <div class="board-detail-head" hidden><h3></h3><p class="board-status"></p></div>
         <div class="board-actions">
-          <button type="button" class="board-copy" data-copy="prompt" title="Copy session-start command"><span class="board-copy-slot" aria-hidden="true"><svg class="board-copy-ico" viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="m5 6.5 2 1.7-2 1.8m3.5 0H11" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg><svg class="board-copy-check" viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 8.5 3 3 6-6.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span class="board-copy-label"><span>Session</span><span>Copied</span><span>Failed</span></span></button>
+          <button type="button" class="board-copy" data-copy="prompt" title="Copy zero-token clean resume pack for a fresh chat"><span class="board-copy-slot" aria-hidden="true"><svg class="board-copy-ico" viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="m5 6.5 2 1.7-2 1.8m3.5 0H11" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg><svg class="board-copy-check" viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 8.5 3 3 6-6.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span class="board-copy-label"><span>Resume</span><span>Copied</span><span>Failed</span></span></button>
           <button type="button" class="board-copy" data-copy="path" title="Copy folder path"><span class="board-copy-slot" aria-hidden="true"><svg class="board-copy-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h2.8l1.2 1.5H12.5A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg><svg class="board-copy-check" viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 8.5 3 3 6-6.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span class="board-copy-label"><span>Folder</span><span>Copied</span><span>Failed</span></span></button>
           <button type="button" class="board-copy" data-copy="compact" title="Copy compact-all command"><span class="board-copy-slot" aria-hidden="true"><svg class="board-copy-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 5.2 8 2.8l5 2.4-5 2.4-5-2.4Zm0 3 5 2.4 5-2.4M3 11.2l5 2.4 5-2.4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg><svg class="board-copy-check" viewBox="0 0 16 16" aria-hidden="true"><path d="m3.5 8.5 3 3 6-6.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span class="board-copy-label"><span>Compact</span><span>Copied</span><span>Failed</span></span></button>
           <span class="board-sr-only" role="status" aria-live="polite"></span>
@@ -364,15 +364,17 @@ for (const button of copyButtons) button.addEventListener("click", async () => {
   const catalog = feed.snapshot?.catalog;
   const action = button.dataset.copy;
   const brainRoot = feed.snapshot?.brainRoot;
+  const room = action === "prompt" ? projects.find((item) => item.id === project) : undefined;
   const text = action === "compact" ? compactPrompt(project, catalog, brainRoot)
-    : action === "prompt" ? sessionStartPrompt(project, catalog, brainRoot) : workspacePath(project, catalog);
+    : action === "prompt" ? (room ? resumePackPrompt(room, feed.snapshot) : null) : workspacePath(project, catalog);
   const done = text !== null && await writeClipboard(text, selection);
   if (project !== selected) return;
   if (selection !== selectionSeq) return;
   resetCopy(button);
   button.dataset.copyState = done ? "done" : "failed";
-  const actionLabel = action === "compact" ? "compact-all command" : action === "prompt" ? "session command" : "folder path";
-  if (typeof copyLive !== "undefined") setText(copyLive, done ? `Copied ${actionLabel}` : `Could not copy ${actionLabel}`);
+  const actionLabel = action === "compact" ? "compact-all command" : action === "prompt" ? "clean resume pack" : "folder path";
+  const size = done && action === "prompt" ? ` (~${estimateTokens(text!)} tokens)` : "";
+  if (typeof copyLive !== "undefined") setText(copyLive, done ? `Copied ${actionLabel}${size}` : `Could not copy ${actionLabel}`);
   copyTimers.set(button, window.setTimeout(() => resetCopy(button), 1800));
 });
 
@@ -571,6 +573,18 @@ function paintSelection(): void {
   for (const row of tbody.rows) row.classList.toggle("is-selected", row.dataset.row === selected);
   // The stats block follows the selection too; select() paints the detail panel first.
   paintStats();
+  paintResume();
+}
+
+/** The Resume button needs only a snapshot, not a Shared Brain; its tooltip carries the live size estimate. */
+function paintResume(): void {
+  const button = $<HTMLButtonElement>('.board-copy[data-copy="prompt"]');
+  const room = projects.find((item) => item.id === selected);
+  const text = room ? resumePackPrompt(room, feed.snapshot) : null;
+  button.disabled = text === null;
+  const size = text === null ? "" : ` (~${estimateTokens(text)} tokens)`;
+  const title = `Copy zero-token clean resume pack${size} for a fresh chat`;
+  if (button.title !== title) button.title = title;
 }
 
 function paintView(view: BoardView): void {
@@ -964,6 +978,7 @@ function paintTimed(): void {
   paintDots(telemetry.activeCards);
   paintDetail();
   paintStats();
+  paintResume();
   paintMap();
   paintEvents();
   paintTitle();

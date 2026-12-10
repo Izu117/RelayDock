@@ -661,7 +661,7 @@ test("board page: events, gate pill and copy actions render through textContent,
   assert.match(source, /setText\(gatesPill,/);
   assert.match(source, /navigator\.clipboard\.writeText\(text\)/);
   assert.match(source, /No new state changes recorded this session\./);
-  assert.match(source, /Copy session-start command/);
+  assert.match(source, /Copy zero-token clean resume pack/);
   assert.match(source, /Copy folder path/);
   assert.match(source, /data-theme-choice="light" aria-pressed="true">Light</);
   assert.match(source, /data-theme-choice="dark" aria-pressed="false">Dark</);

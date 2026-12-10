@@ -677,10 +677,10 @@ test("telemetry transitions live only in motion-craft.css, mirrored for the opt-
 test("compact 2.5D board shell: 3-icon copy toolbar, collapsible tech drawer, and horizontal agent deck", () => {
   const source = readFileSync(new URL("../src/office-board.ts", import.meta.url), "utf8");
   for (const needle of [
-    'title="Copy session-start command"',
+    'title="Copy zero-token clean resume pack for a fresh chat"',
     'title="Copy folder path"',
     'title="Copy compact-all command"',
-    "<span>Session</span>",
+    "<span>Resume</span>",
     "<span>Folder</span>",
     "<span>Compact</span>",
     'class="board-sr-only" role="status" aria-live="polite"',
