@@ -11,7 +11,6 @@ Commands: [relaydock]
 Installers:
   - Architecture: x64
     InstallerUrl: https://github.com/Izu117/RelayDock/releases/download/v2.0.0/RelayDock.exe
-    # Placeholder only. Release automation must substitute the published executable's SHA-256.
-    InstallerSha256: '0000000000000000000000000000000000000000000000000000000000000000'
+    InstallerSha256: 'DCC265B421B97F875D0F4992DF03E44F8DC273700DFE8C913871F7D9F173F35E'
 ManifestType: singleton
 ManifestVersion: 1.6.0

@@ -387,7 +387,9 @@ internal static class SelfTest
             commands.Add(args);
             return exit;
         };
-        var job = new ScheduleJob { id = "demo-1", name = "Demo", target = Assembly.GetExecutingAssembly().Location,
+        // Assembly.Location can retain an 8.3 alias (RUNNER~1) that SafePath expands in the launch plan.
+        string testExe = Path.GetFullPath(Assembly.GetExecutingAssembly().Location);
+        var job = new ScheduleJob { id = "demo-1", name = "Demo", target = testExe,
             hour = 7, minute = 5, intervalMinutes = 15 };
         using (var engine = new ScheduleEngine(runtime, false, warnings.Add, null, fake))
         {
@@ -473,7 +475,7 @@ internal static class SelfTest
         passed.Add("task-scheduler-sync");
 
         var json = Json.Serializer();
-        var app = new { id = "demo-app", name = "Demo", exe = Assembly.GetExecutingAssembly().Location,
+        var app = new { id = "demo-app", name = "Demo", exe = testExe,
             mode = "LaunchOnly", pid = 321, secret = "private-value", extension = "keep" };
         var legacy = new { id = "daily", name = "Daily", kind = "AppOrUrl", target = app.id,
             launchMode = "LaunchOnly", hour = 8, minute = 11, timeoutSeconds = 90, extension = "keep" };
