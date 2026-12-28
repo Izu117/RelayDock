@@ -672,7 +672,7 @@ internal static class SelfTest
 
     private static void CheckStandalone(List<string> passed)
     {
-        string root = Path.Combine(Path.GetTempPath(), "RelayDock portable " + Guid.NewGuid().ToString("N"));
+        string root = Path.Combine(Path.GetTempPath(), "rd " + Guid.NewGuid().ToString("N").Substring(0, 8));
         string lab = Path.Combine(root, @"runs\phase3a-lab");
         string data = Path.Combine(root, "user data");
         string launcher = Path.Combine(root, Program.LauncherPath);
@@ -726,7 +726,8 @@ internal static class SelfTest
                 !startup.Enabled, "portable startup command");
             stored = startup.Command + " --show";
             Check(!startup.Enabled, "reject different startup arguments");
-            string foreign = registration(office).Command;
+            // Avoid repeating the temp path a third time in the simulated Run entry.
+            string foreign = registration(new RuntimeConfig(@"C:\rd repo", data)).Command;
             stored = foreign;
             Check(startup.State == StartupRegistrationState.OwnedByOtherProfile &&
                 !startup.SetEnabled(false, force: true) && !startup.SetEnabled(true) && stored == foreign &&
