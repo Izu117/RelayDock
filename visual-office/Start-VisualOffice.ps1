@@ -1,16 +1,24 @@
 [CmdletBinding()]
-param([switch]$Install, [switch]$RunnerFixture, [switch]$RealRunnerSmoke)
+param([switch]$Install, [switch]$RunnerFixture, [switch]$RealRunnerSmoke, [switch]$Dev)
 
 $ErrorActionPreference = 'Stop'
 if ($RunnerFixture -and $RealRunnerSmoke) { throw 'Choose only one runner mode.' }
 $repo = Split-Path -Parent $PSScriptRoot
 $app = Join-Path $repo 'runs/phase3a-lab/app'
-$items = 'package.json', 'package-lock.json', 'tsconfig.json', 'index.html', 'src', 'tests',
-    'vite.config.mjs', 'cli-bridge.mjs', 'Test-ClaudeProcess.ps1',
-    'runner-host.py', 'background-runner.mjs', 'session-watch.mjs', 'process-sensor.mjs', 'agent-activity.mjs', 'codex-activity.mjs',
+$items = 'package.json', 'package-lock.json', 'tsconfig.json', 'index.html', 'src',
+    'vite.config.mjs', 'server.mjs', 'cli-bridge.mjs',
+    'session-watch.mjs', 'process-sensor.mjs', 'agent-activity.mjs', 'codex-activity.mjs',
     'shared-brain-reader.mjs', 'antigravity-activity.mjs', 'brain-hygiene.mjs',
-    'provider-adapters.mjs', 'cursor-activity.mjs', 'src/workspace-discovery.mjs'
-$optionalItems = @('office-agents.json', 'office-projects.json')
+    'provider-adapters.mjs', 'cursor-activity.mjs'
+$optionalItems = @('office-agents.json', 'office-projects.json', 'tests', 'Test-ClaudeProcess.ps1',
+    'runner-host.py', 'background-runner.mjs')
+if ($RunnerFixture -or $RealRunnerSmoke) {
+    foreach ($file in 'runner-host.py', 'background-runner.mjs') {
+        if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot $file) -PathType Leaf)) {
+            throw "Runner switches require $file. Use a development checkout."
+        }
+    }
+}
 # Exit codes: 0 launched or already running with a matching lab; 1 any failure (throw); 3 already running, but the
 # lab differs from this checkout (read-only report, nothing was touched).
 $labDriftExit = 3
@@ -61,16 +69,18 @@ function Get-LabDrift {
     }
     return , @($drift | Sort-Object -Unique)
 }
-# Check port 4173 before staging any file, so a second launch cannot touch the running lab.
+# Only reuse a running lab when its entry point matches the requested mode.
+$useVite = $Dev -or $RunnerFixture -or $RealRunnerSmoke
 $port = 4173
-# Vite binds 127.0.0.1, so a wildcard listener (0.0.0.0 or ::) blocks it as well.
+$serverJs = Join-Path $app 'server.mjs'
+$viteJs = Join-Path $app 'node_modules\vite\bin\vite.js'
 $listener = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue |
     Where-Object { $_.LocalAddress -in '127.0.0.1', '0.0.0.0', '::' } | Select-Object -First 1
 if ($listener) {
     $owner = Get-CimInstance Win32_Process -Filter "ProcessId=$($listener.OwningProcess)" -ErrorAction SilentlyContinue
-    $viteJs = ((Join-Path $app 'node_modules\vite\bin\vite.js') -replace '/', '\').ToLowerInvariant()
+    $entry = if ($useVite) { $viteJs } else { $serverJs }
     $cmd = if ($owner -and $owner.CommandLine) { ($owner.CommandLine -replace '/', '\' -replace '\\+', '\' -replace '\\\.bin\\\.\.\\', '\').ToLowerInvariant() } else { '' }
-    $isLab = $owner.Name -eq 'node.exe' -and $cmd.Contains($viteJs) -and $cmd -match "(?:^|\s)--port\s+$port(?:\s|$)"
+    $isLab = $owner.Name -eq 'node.exe' -and $cmd.Contains(($entry -replace '/', '\').ToLowerInvariant()) -and $cmd -match "(?:^|\s)--port\s+$port(?:\s|$)"
     if ($isLab) {
         try {
             $watch = Invoke-RestMethod -Uri "http://127.0.0.1:$port/__izu/watch" -TimeoutSec 3
@@ -81,6 +91,9 @@ if ($listener) {
         Write-Host "RelayDock is already running (PID $($listener.OwningProcess)): http://127.0.0.1:$port/"
         # Launch-time check only: read-only, the running process and the lab are left as they are.
         $drift = Get-LabDrift -Source $PSScriptRoot -Lab $app -Items $items -OptionalItems $optionalItems
+        if (-not $useVite -and -not (Test-Path -LiteralPath (Join-Path $app 'dist/index.html') -PathType Leaf)) {
+            $drift += 'dist/index.html'
+        }
         if ($drift.Count) {
             Write-Host "The running lab differs from this checkout in $($drift.Count) file(s):"
             $drift | ForEach-Object { Write-Host "  $_" }
@@ -91,7 +104,7 @@ if ($listener) {
     }
     if ($isLab) { throw "RelayDock already runs on port $port (PID $($listener.OwningProcess)). Stop it first, then rerun with -Install, -RunnerFixture or -RealRunnerSmoke. Nothing was copied or changed." }
     $ownerName = if ($owner) { $owner.Name } else { 'unknown' }
-    throw "Port $port is in use by PID $($listener.OwningProcess) ($ownerName), which is not the RelayDock lab server. It was left running and nothing was copied. Stop it yourself or free the port, then rerun."
+    throw "Port $port is in use by PID $($listener.OwningProcess) ($ownerName), which is not the RelayDock lab server for this mode. It was left running and nothing was copied. Stop it yourself or free the port, then rerun."
 }
 New-Item -ItemType Directory -Path $app -Force | Out-Null
 # Remove obsolete modules, tests, and assets from older staged copies.
@@ -115,18 +128,20 @@ foreach ($item in $items) {
 foreach ($item in $optionalItems) {
     $from = Join-Path $PSScriptRoot $item
     $copy = Join-Path $app $item
-    if (Test-Path -LiteralPath $from -PathType Leaf) {
-        Copy-Item -LiteralPath $from -Destination $copy -Force
+    if (Test-Path -LiteralPath $from) {
+        Copy-Item -LiteralPath $from -Destination $app -Recurse -Force
     } elseif (Test-Path -LiteralPath $copy -PathType Leaf) {
         Remove-Item -LiteralPath $copy -Force
     }
 }
 
 Push-Location -LiteralPath $app
+$previousRunner = $env:RELAYDOCK_ENABLE_DEV_RUNNER
 $previousFixture = $env:IZU_PHASE4A_FIXTURE
 $previousSmoke = $env:IZU_PHASE4A_SMOKE
 $previousRepoRoot = $env:RELAYDOCK_REPO_ROOT
 try {
+    $env:RELAYDOCK_ENABLE_DEV_RUNNER = if ($RunnerFixture -or $RealRunnerSmoke) { '1' } else { '0' }
     $env:IZU_PHASE4A_FIXTURE = if ($RunnerFixture) { '1' } else { '0' }
     $env:IZU_PHASE4A_SMOKE = if ($RealRunnerSmoke) { '1' } else { '0' }
     $env:RELAYDOCK_REPO_ROOT = $repo
@@ -153,13 +168,38 @@ try {
         npm.cmd ci --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org --cache ../npm-cache
         if ($LASTEXITCODE) { throw "npm ci failed ($LASTEXITCODE)" }
     }
-    if (-not (Test-Path -LiteralPath 'node_modules/.bin/vite.cmd')) {
+    # Cache only successful lab builds. A -Dev sync may have changed inputs since the last build.
+    $stamp = Join-Path $app 'dist/.relaydock-build'
+    if (-not $useVite) {
+        $inputs = Get-ChildItem -LiteralPath 'src' -File -Recurse -Force
+        $inputs = @($inputs) + @(Get-Item -LiteralPath 'index.html', 'vite.config.mjs', 'tsconfig.json', 'package.json', 'package-lock.json')
+        $signature = ($inputs | Sort-Object FullName | ForEach-Object {
+            $_.FullName.Substring($app.Length) + ' ' + (Get-FileHash -LiteralPath $_.FullName).Hash
+        }) -join "`n"
+        $build = -not (Test-Path -LiteralPath 'dist/index.html' -PathType Leaf) -or
+            -not (Test-Path -LiteralPath $stamp -PathType Leaf) -or
+            (Get-Content -LiteralPath $stamp -Raw -Encoding UTF8) -cne $signature
+    }
+    if (($useVite -or $build) -and -not (Test-Path -LiteralPath 'node_modules/.bin/vite.cmd')) {
         throw 'Lab dependencies are missing. Rerun this script with -Install to install the locked packages.'
     }
-    npm.cmd run dev
-    if ($LASTEXITCODE) { throw "Vite exited with code $LASTEXITCODE" }
+    if ($useVite) {
+        npm.cmd run dev
+        if ($LASTEXITCODE) { throw "Vite exited with code $LASTEXITCODE" }
+    } else {
+        if ($build) {
+            npm.cmd run build
+            if ($LASTEXITCODE -or -not (Test-Path -LiteralPath 'dist/index.html' -PathType Leaf)) {
+                throw "RelayDock build failed ($LASTEXITCODE)"
+            }
+            Set-Content -LiteralPath $stamp -Value $signature -Encoding UTF8 -NoNewline
+        }
+        node.exe $serverJs --port $port
+        if ($LASTEXITCODE) { throw "RelayDock exited with code $LASTEXITCODE" }
+    }
 }
 finally {
+    $env:RELAYDOCK_ENABLE_DEV_RUNNER = $previousRunner
     $env:IZU_PHASE4A_FIXTURE = $previousFixture
     $env:IZU_PHASE4A_SMOKE = $previousSmoke
     $env:RELAYDOCK_REPO_ROOT = $previousRepoRoot

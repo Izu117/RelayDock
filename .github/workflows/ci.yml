@@ -36,6 +36,7 @@ jobs:
         run: npm --prefix visual-office test
 
       - name: Run Python Windows Job tests
+        if: hashFiles('tests/test_windows_job.py') != '' && hashFiles('izu_office/windows_job.py') != ''
         run: python -B -m unittest discover -s tests -v
 
       - name: Build & self-test RelayDock.exe
@@ -45,11 +46,17 @@ jobs:
           .\visual-office\tray\Build-RelayDock.ps1 -OutputPath $tmpExe
           $size = (Get-Item $tmpExe).Length
           Write-Host "RelayDock.exe size: $size bytes"
-          if ($size -ge 350KB) { throw "RelayDock.exe is $size bytes (limit 350 KB)" }
-          $out = & $tmpExe --self-test | Out-String
+          if ($size -ge 350000) { throw "RelayDock.exe is $size bytes (must be below 350000 bytes)" }
+          $pkgVer = (Get-Content visual-office/package.json -Raw | ConvertFrom-Json).version
+          $version = & $tmpExe --version | Out-String
+          if ($LASTEXITCODE -ne 0 -or $version.Trim() -cne "RelayDock $pkgVer.0") { throw "Unexpected version $version" }
+          $testExe = Join-Path $env:RUNNER_TEMP 'RelayDock-ci-test.exe'
+          .\visual-office\tray\Build-RelayDock.ps1 -IncludeSelfTest -OutputPath $testExe
+          $out = & $testExe --self-test | Out-String
           Write-Host $out
           if ($LASTEXITCODE -ne 0) { throw "--self-test exited with $LASTEXITCODE" }
-          if ($out -notmatch 'PASS') { throw "--self-test did not report PASS" }
+          $report = $out | ConvertFrom-Json
+          if ($report.result -cne 'PASS' -or $report.checks.Count -ne 51) { throw "Incomplete self-test" }
 
   verify-linux:
     name: Verify (Linux)

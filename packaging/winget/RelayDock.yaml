@@ -1,0 +1,17 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
+PackageIdentifier: Izu117.RelayDock
+PackageVersion: 2.0.0
+PackageLocale: en-US
+Publisher: Izu117
+PackageName: RelayDock
+License: MIT
+ShortDescription: Native Windows tray dock and floating status monitor for developer tools.
+InstallerType: portable
+Commands: [relaydock]
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/Izu117/RelayDock/releases/download/v2.0.0/RelayDock.exe
+    # Placeholder only. Release automation must substitute the published executable's SHA-256.
+    InstallerSha256: '0000000000000000000000000000000000000000000000000000000000000000'
+ManifestType: singleton
+ManifestVersion: 1.6.0

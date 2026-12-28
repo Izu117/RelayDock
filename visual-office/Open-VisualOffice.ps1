@@ -4,12 +4,17 @@ param()
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 $exe = Join-Path $repo 'runs\phase3a-lab\RelayDock.exe'
-$source = Join-Path $PSScriptRoot 'tray\RelayDock.cs'
+$tray = Join-Path $PSScriptRoot 'tray'
+$build = Join-Path $tray 'Build-RelayDock.ps1'
 
 try {
+    $sources = Get-ChildItem -LiteralPath $tray -Filter '*.cs' -File |
+        Where-Object { $_.Name -ne 'RelayDock.SelfTest.cs' }
+    $inputs = @($sources) + @(Get-Item -LiteralPath $build, (Join-Path $tray 'RelayDock.ico'))
+    $newest = $inputs | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
     if (-not (Test-Path -LiteralPath $exe -PathType Leaf) -or
-        (Get-Item -LiteralPath $exe).LastWriteTimeUtc -lt (Get-Item -LiteralPath $source).LastWriteTimeUtc) {
-        & (Join-Path $PSScriptRoot 'tray\Build-RelayDock.ps1')
+        (Get-Item -LiteralPath $exe).LastWriteTimeUtc -lt $newest.LastWriteTimeUtc) {
+        & $build
     }
 } catch {
     # Windows prevents replacing a running executable. Keep the existing tray usable after a failed rebuild.

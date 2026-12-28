@@ -1,6 +1,5 @@
 import "./office-board.css";
 import "./flow-map.css";
-import "./neon-composer.css";
 import "./motion-craft.css";
 import "./project-switchboard.css";
 import { createProjectSwitchboard, isActiveItem, type SwitchboardItem } from "./project-switchboard.ts";
@@ -12,7 +11,6 @@ import { roomsFor, type RoomConfig } from "./office-rooms.ts";
 import { createFlowMap } from "./flow-map.ts";
 import { formatElapsed } from "./flow-map-model.ts";
 import { mountLegacyNotice } from "./legacy-notice.ts";
-import { createNeonComposer } from "./neon-composer.ts";
 import { routeFor, searchForView, type OfficeView } from "./route.ts";
 import { activityTime } from "./claude-activity.ts";
 import { createEventFeed, eventId, focusIndex, freshEventIds, visibleEvents, type FeedEvent } from "./event-feed.ts";
@@ -49,7 +47,6 @@ document.body.innerHTML = `
     <div class="board-heading">
       <h1>Work Board</h1>
       <div class="board-heading-meta">
-        <button type="button" class="neon-composer-trigger" aria-haspopup="dialog" aria-controls="neon-composer" title="Neon Composer (N)" aria-keyshortcuts="N">Neon Composer</button>
         <button type="button" class="ps-trigger" aria-expanded="false" aria-controls="project-switchboard" title="Choose which projects to track" disabled><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4.5h5.5m4 0H14M2 11.5h2.5m4 0H14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><circle cx="9.5" cy="4.5" r="2" fill="none" stroke="currentColor" stroke-width="1.4"/><circle cx="6.5" cy="11.5" r="2" fill="none" stroke="currentColor" stroke-width="1.4"/></svg><span>Tracked</span><span class="ps-trigger-badge" hidden></span></button>
         <button type="button" class="board-gates" aria-controls="board-detail-title" title="Jump to a project with pending gates (G)" aria-keyshortcuts="G" hidden></button>
         <p class="board-sync">No data yet.</p>
@@ -343,12 +340,10 @@ async function writeClipboard(text: string, boardSelection?: number): Promise<bo
     return true;
   } catch {
     if (seq !== copySeq || (boardSelection !== undefined && boardSelection !== selectionSeq)) return false;
-    // Keep the temporary textarea inside the active dialog so native modality allows selection.
     const active = document.activeElement as HTMLElement | SVGElement | null;
-    const host = document.querySelector(".neon-composer[open]") ?? document.body;
     const area = el("textarea", { class: "board-copy-buffer", attrs: { readonly: "", "aria-hidden": "true" } });
     area.value = text;
-    host.append(area);
+    document.body.append(area);
     area.select();
     let done = false;
     try { done = document.execCommand("copy"); } catch { done = false; }
@@ -419,21 +414,13 @@ function clearFreshEvents(): void {
   for (const node of eventList.querySelectorAll<HTMLElement>("[data-fresh]")) delete node.dataset.fresh;
 }
 
-const composerTrigger = $<HTMLButtonElement>(".neon-composer-trigger");
-const composer = createNeonComposer(writeClipboard, document, composerTrigger);
-composerTrigger.addEventListener("click", () => {
-  composerTrigger.focus({ preventScroll: true });
-  composer.open(selected);
-});
-
 // One page, two layouts. Switching keeps the selection and the poller, and only rewrites the `view` query parameter.
 const initialMotionOverride = resolveMotionOverride(location.search, savedMotionOverride());
 applyMotionOverride(initialMotionOverride);
-const flowMap = createFlowMap(pick, document,(demo) => {
+const flowMap = createFlowMap(pick, document, (demo) => {
   if (demo) demoSince = Date.now();
   paintEvents();
-  paintComposerTelemetry();
-}, () => composer.open(selected), {
+}, {
   initialMotionOverride,
   onMotionOverrideChange: (on) => {
     saveMotionOverride(on);
@@ -461,7 +448,6 @@ function setView(next: OfficeView, updateUrl: boolean): void {
   if (updateUrl) history.replaceState(history.state, "", location.pathname + searchForView(location.search, next) + location.hash);
   paintMap();
   paintEvents();
-  paintComposerTelemetry();
 }
 for (const [id, button] of viewButtons) button.addEventListener("click", () => { if (id !== view) setView(id, true); });
 
@@ -511,43 +497,36 @@ trackedTrigger.addEventListener("click", () => switchboard.toggle(trackedTrigger
 
 // Single-key shortcuts (shortcuts.ts). A key is consumed only when it actually did something.
 let projectIds = projects.map((room) => room.id);
-// N and / wait for keyup because Chromium can insert the shortcut character into a field focused during keydown.
-let pendingComposerKey: string | null = null;
+// / waits for keyup because Chromium can insert the shortcut character into a field focused during keydown.
 let pendingFilterKey = false;
 document.addEventListener("keydown", (event) => {
-  const composerOpen = document.querySelector(".neon-composer[open]") !== null;
   if (switchboard.isOpen()) {
     // Escape closes the drawer unless something nearer already used it.
-    if (event.key === "Escape" && !composerOpen && !event.defaultPrevented && !event.isComposing) return switchboard.close();
+    if (event.key === "Escape" && !event.defaultPrevented && !event.isComposing) return switchboard.close();
     // Single-key shortcuts stay quiet while focus is in the drawer.
     if (switchboard.panel.contains(event.target as Node)) return;
   }
-  const action = resolveShortcut(event, { composerOpen, projectIds });
+  const action = resolveShortcut(event, { projectIds });
   if (!action) return;
   if (action.kind === "next-gate" && !gotoNextGate()) return;
   // The filter lives in the board's project column, which the map hides.
   if (action.kind === "focus-filter" && view === "map") return;
   // Consumed before acting.
   event.preventDefault();
-  if (action.kind === "composer") pendingComposerKey = event.key.toLowerCase();
-  else if (action.kind === "toggle-view") setView(view === "map" ? "board" : "map", true);
+  if (action.kind === "toggle-view") setView(view === "map" ? "board" : "map", true);
   else if (action.kind === "select-project") pick(action.projectId);
   else if (action.kind === "focus-filter") pendingFilterKey = true;
 });
 document.addEventListener("keyup", (event) => {
   if (pendingFilterKey && event.key === "/") {
     pendingFilterKey = false;
-    if (document.querySelector(".neon-composer[open]") === null && view !== "map") {
+    if (view !== "map") {
       filterInput.focus({ preventScroll: true });
     }
   }
-  if (pendingComposerKey === null || event.key.toLowerCase() !== pendingComposerKey) return;
-  pendingComposerKey = null;
-  if (document.querySelector(".neon-composer[open]") === null) composer.open(selected);
 });
 // Alt+Tab mid-press can leave a shortcut without a keyup here.
 window.addEventListener("blur", () => {
-  pendingComposerKey = null;
   pendingFilterKey = false;
 });
 // Live run/gate badge in the tab title, from real data only (never the preview).
@@ -559,10 +538,6 @@ function paintTitle(): void {
 function paintMap(): void {
   if (view === "map") flowMap.render(feed.connection, viewSnapshot(), Date.now(), selected);
   else flowMap.stopMotion();
-}
-
-function paintComposerTelemetry(): void {
-  composer.update(view === "map" && flowMap.demo ? null : feed.snapshot, feed.connection);
 }
 
 let lastView = "";
@@ -990,7 +965,6 @@ function render(): void {
   session.observe(events.events());
   paintTimed();
   paintGates();
-  paintComposerTelemetry();
 }
 
 const feed = createWatchFeed(render, { reconnectGraceMs: RECONNECT_GRACE_MS });

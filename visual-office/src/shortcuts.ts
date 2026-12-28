@@ -1,10 +1,9 @@
 /**
- * Global single-key shortcuts for the office page: N composer, M board / map, G next pending gate, / project filter, 1–9 projects in board
- * order (the six fixed projects keep 1–6; discovered ones follow). Pure: the page decides what each action does. A modifier, a held key, an open composer or typing in a field
+ * Global single-key shortcuts for the office page: M board / map, G next pending gate, / project filter, 1–9 projects in board
+ * order (the six fixed projects keep 1–6; discovered ones follow). Pure: the page decides what each action does. A modifier, a held key, or typing in a field
  * always wins, so a shortcut never steals a keystroke.
  */
 export type ShortcutAction =
-  | { kind: "composer" }
   | { kind: "toggle-view" }
   | { kind: "next-gate" }
   | { kind: "focus-filter" }
@@ -30,13 +29,12 @@ export function isEditableTarget(target: unknown): boolean {
   return false;
 }
 
-export function resolveShortcut(event: ShortcutEvent, state: { composerOpen: boolean; projectIds: readonly string[] }): ShortcutAction {
+export function resolveShortcut(event: ShortcutEvent, state: { projectIds: readonly string[] }): ShortcutAction {
   if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.repeat) return null;
   // An IME (Vietnamese Telex/VNI and others) owns every key while it composes; Chromium reports those keys as "Process".
   if (event.isComposing === true || event.key === "Process") return null;
-  if (state.composerOpen || isEditableTarget(event.target)) return null;
+  if (isEditableTarget(event.target)) return null;
   switch (event.key) {
-    case "n": case "N": return { kind: "composer" };
     case "m": case "M": return { kind: "toggle-view" };
     case "g": case "G": return { kind: "next-gate" };
     case "/": return { kind: "focus-filter" };

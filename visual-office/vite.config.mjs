@@ -2,10 +2,9 @@ import { defineConfig } from "vite";
 import { realpathSync, statSync } from "node:fs";
 import { basename, dirname, join, posix, resolve } from "node:path";
 import { verifiedRoot, verifyGitRoot } from "./cli-bridge.mjs";
-import { backgroundRunner } from "./background-runner.mjs";
 import { OFFICE_AGENTS_FILE, OFFICE_PROJECTS_FILE, sessionWatch } from "./session-watch.mjs";
 
-const protectedFile = /(?:^|\/)office-(?:agents|projects|apps)\.json(?:[:. /?#]|$)/i;
+const protectedFile = /(?:^|\/)(?:office-(?:agents|projects|apps)|relaydock-(?:schedules|schedule-state))\.json(?:[:. /?#]|$)/i;
 const watchRegistries = [OFFICE_AGENTS_FILE, OFFICE_PROJECTS_FILE, join(dirname(OFFICE_AGENTS_FILE), "office-apps.json")];
 const windows = process.platform === "win32";
 const fsPrefix = "/@fs/";
@@ -61,7 +60,12 @@ const protectOfficeAgents = {
   name: "protect-office-agents",
   configureServer(server) {
     const { root } = server.config;
-    const registries = [...new Set([...watchRegistries, ...watchRegistries.map((file) => join(root, basename(file)))])];
+    const scheduleDirs = [root, resolve(root, "../runs/phase3a-lab")];
+    if (process.env.LOCALAPPDATA) scheduleDirs.push(join(process.env.LOCALAPPDATA, "RelayDock"));
+    const registries = [...new Set([
+      ...watchRegistries, ...watchRegistries.map((file) => join(root, basename(file))),
+      ...scheduleDirs.flatMap((dir) => [join(dir, "relaydock-schedules.json"), join(dir, "relaydock-schedule-state.json")]),
+    ])];
     server.middlewares.use((req, res, next) => {
       const path = (req.url ?? "").split(/[?#]/, 1)[0];
       let blocked = true;
@@ -77,8 +81,17 @@ const protectOfficeAgents = {
   },
 };
 
+const plugins = [protectOfficeAgents];
+if (process.env.RELAYDOCK_ENABLE_DEV_RUNNER === "1") {
+  // Keep the optional module out of Vite's config bundle for public exports.
+  const runnerModule = new URL("./background-runner.mjs", import.meta.url).href;
+  const { backgroundRunner } = await import(runnerModule);
+  plugins.push(backgroundRunner(verifiedRoot, verifyGitRoot));
+}
+plugins.push(sessionWatch());
+
 export default defineConfig({
   publicDir: false,
   server: { cors: false },
-  plugins: [protectOfficeAgents, backgroundRunner(verifiedRoot, verifyGitRoot), sessionWatch()],
+  plugins,
 });

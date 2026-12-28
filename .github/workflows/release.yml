@@ -6,19 +6,21 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (for example v1.0.0). Required when run manually."
+        description: "Release tag (for example v2.0.0). Required when run manually."
         required: true
-
-permissions:
-  contents: write
 
 jobs:
   release:
     name: Build & publish RelayDock.exe
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     runs-on: windows-latest
     env:
       RELEASE_TAG: ${{ github.event_name != 'workflow_dispatch' && github.ref_name || inputs.tag }}
       GH_TOKEN: ${{ github.token }}
+      SIGN_RELEASE: ${{ secrets.AUTHENTICODE_PFX_BASE64 != '' && secrets.AUTHENTICODE_PFX_PASSWORD != '' }}
     steps:
       - name: Validate release tag
         shell: pwsh
@@ -44,13 +46,51 @@ jobs:
         run: |
           .\visual-office\tray\Build-RelayDock.ps1 -OutputPath "$env:RUNNER_TEMP\RelayDock.exe"
 
-      - name: Self-test RelayDock.exe
+      - name: Verify release version and run separate self-test build
         shell: pwsh
         run: |
-          $out = & "$env:RUNNER_TEMP\RelayDock.exe" --self-test | Out-String
+          $tmpExe = "$env:RUNNER_TEMP\RelayDock.exe"
+          $pkgVer = (Get-Content visual-office/package.json -Raw | ConvertFrom-Json).version
+          if ($env:GITHUB_REF_NAME -cne "v$pkgVer") { throw "Expected tag v$pkgVer, got $env:GITHUB_REF_NAME" }
+          if ($env:RELEASE_TAG -cne "v$pkgVer") { throw "Release target must be v$pkgVer" }
+          $version = & $tmpExe --version | Out-String
+          if ($LASTEXITCODE -ne 0 -or $version.Trim() -cne "RelayDock $pkgVer.0") { throw "Unexpected version $version" }
+          $testExe = Join-Path $env:RUNNER_TEMP 'RelayDock-ci-test.exe'
+          .\visual-office\tray\Build-RelayDock.ps1 -IncludeSelfTest -OutputPath $testExe
+          $out = & $testExe --self-test | Out-String
           Write-Host $out
           if ($LASTEXITCODE -ne 0) { throw "--self-test exited with $LASTEXITCODE" }
-          if ($out -notmatch 'PASS') { throw "--self-test did not report PASS" }
+          $report = $out | ConvertFrom-Json
+          if ($report.result -cne 'PASS' -or $report.checks.Count -ne 51) { throw "Incomplete self-test" }
+
+      - name: Sign and verify RelayDock.exe with Authenticode
+        if: env.SIGN_RELEASE == 'true'
+        shell: pwsh
+        env:
+          AUTHENTICODE_PFX_BASE64: ${{ secrets.AUTHENTICODE_PFX_BASE64 }}
+          AUTHENTICODE_PFX_PASSWORD: ${{ secrets.AUTHENTICODE_PFX_PASSWORD }}
+        run: |
+          $exe = Join-Path $env:RUNNER_TEMP 'RelayDock.exe'
+          $pfx = Join-Path $env:RUNNER_TEMP ("{0}.pfx" -f [guid]::NewGuid())
+          try {
+            $tool = Get-ChildItem -Path 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe' -File |
+              Sort-Object { [version]$_.Directory.Parent.Name } -Descending |
+              Select-Object -First 1 -ExpandProperty FullName
+            if (-not $tool) { throw 'Windows SDK signtool.exe not found.' }
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:AUTHENTICODE_PFX_BASE64))
+            & $tool sign /f $pfx /p $env:AUTHENTICODE_PFX_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $exe
+            if ($LASTEXITCODE -ne 0) { throw 'Authenticode signing failed.' }
+            & $tool verify /pa $exe
+            if ($LASTEXITCODE -ne 0) { throw 'Authenticode verification failed.' }
+          } finally {
+            if (Test-Path -LiteralPath $pfx) { Remove-Item -LiteralPath $pfx -Force }
+          }
+
+      - name: Attest release executable
+        if: github.event.repository.private == false
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: ${{ runner.temp }}/RelayDock.exe
 
       - name: Generate SHA256SUMS.txt
         shell: pwsh
@@ -67,6 +107,6 @@ jobs:
           if ($LASTEXITCODE -eq 0) {
             gh release upload $env:RELEASE_TAG @assets --clobber
           } else {
-            gh release create $env:RELEASE_TAG @assets --verify-tag --title "RelayDock $env:RELEASE_TAG" --generate-notes --notes 'Clone RelayDock, check out this release tag, then run `RelayDock.exe --repo <path-to-RelayDock> --show`.'
+            gh release create $env:RELEASE_TAG @assets --verify-tag --title "RelayDock $env:RELEASE_TAG" --generate-notes --notes 'Double-click RelayDock.exe for Standalone Mode. Optional Office Mode requires Node.js 22.18+. Clone RelayDock at this tag, run `.\visual-office\Start-VisualOffice.ps1 -Install`, then open another terminal and run `RelayDock.exe --repo <path-to-RelayDock> --show`.'
           }
           if ($LASTEXITCODE -ne 0) { throw "gh release failed with $LASTEXITCODE" }

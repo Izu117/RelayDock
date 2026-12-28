@@ -203,7 +203,7 @@ export type FlowMapOptions = {
 
 type ProjectSpec = { id: string; name: string };
 
-export function createFlowMap(onSelectProject: (id: string) => void, doc: Document = document, onDemoChange?: (demo: boolean) => void, onOpenNeon?: () => void,
+export function createFlowMap(onSelectProject: (id: string) => void, doc: Document = document, onDemoChange?: (demo: boolean) => void,
   { initialMotionOverride = false, onMotionOverrideChange }: FlowMapOptions = {}): FlowMapHandle {
   const svg = <K extends keyof SVGElementTagNameMap>(tag: K, attrs: Record<string, string | number> = {}, ...children: Node[]): SVGElementTagNameMap[K] => {
     const node = doc.createElementNS(SVG, tag) as SVGElementTagNameMap[K];
@@ -328,17 +328,11 @@ export function createFlowMap(onSelectProject: (id: string) => void, doc: Docume
   const cardViews = new Map<string, { button: HTMLButtonElement; name: HTMLElement; route: HTMLSpanElement; status: HTMLSpanElement; watchdog: HTMLSpanElement; gate: HTMLSpanElement; ide: HTMLSpanElement }>();
 
   // Hover, keyboard focus and agent focus only flip attributes: no node moves or resizes.
-  const openNeon = (trigger: SVGElement | HTMLButtonElement) => {
-    if (!onOpenNeon) return;
-    trigger.focus({ preventScroll: true });
-    onOpenNeon();
-  };
-  const activate = (kind: string | null, id: string, trigger: SVGGElement) => {
+  const activate = (kind: string | null, id: string) => {
     if (kind === "project") onSelectProject(id);
     else if (kind === "agent") {
       focusAgent = focusAgent === id ? null : id;
       paintFocus();
-      if (id === "neon") openNeon(trigger);
     }
   };
   // Keeps paired quiet Diamond Gates restored to full opacity whenever their project is hovered, focused, or selected.
@@ -508,7 +502,6 @@ export function createFlowMap(onSelectProject: (id: string) => void, doc: Docume
     for (const [key, view] of nodes) {
       const kind = view.group.getAttribute("data-kind");
       const id = view.group.getAttribute("data-id")!;
-      if (key === "agent:neon" && onOpenNeon) view.group.setAttribute("aria-haspopup", "dialog");
       const touching = [...links.values()].filter((link) => link.fromKey === key || link.toKey === key);
       const enter = () => { for (const link of touching) setLinkFlag(link, "data-hot", true); hoverId = key; paintFocus(); };
       const leave = () => { for (const link of touching) setLinkFlag(link, "data-hot", false); if (hoverId === key) hoverId = null; paintFocus(); };
@@ -516,22 +509,17 @@ export function createFlowMap(onSelectProject: (id: string) => void, doc: Docume
       view.group.addEventListener("pointerleave", leave);
       view.group.addEventListener("focus", enter);
       view.group.addEventListener("blur", leave);
-      view.group.addEventListener("click", () => activate(kind, id, view.group));
+      view.group.addEventListener("click", () => activate(kind, id));
       view.group.addEventListener("keydown", (event) => {
         const key = (event as KeyboardEvent).key;
-        if (key === "Enter" || key === " ") { event.preventDefault(); activate(kind, id, view.group); }
+        if (key === "Enter" || key === " ") { event.preventDefault(); activate(kind, id); }
       });
     }
 
     for (const agent of agents) {
       const status = html("span", { class: "flow-chip-status" });
       const focus = html("span", { class: "flow-chip-focus", hidden: "" });
-      let title: HTMLElement = html("strong", {}, agent.name);
-      if (agent.id === "neon" && onOpenNeon) {
-        const button = html("button", { type: "button", class: "neon-composer-chip", "aria-haspopup": "dialog" }, agent.name);
-        button.addEventListener("click", () => openNeon(button));
-        title = button;
-      }
+      const title = html("strong", {}, agent.name);
       const item = html("li", { class: "flow-chip", "data-agent": agent.id, "data-tone": "unknown", ...slotAttr(agent.id) }, undefined, title, html("span", { class: "flow-chip-role" }, agent.role), status, focus);
       strip.append(item);
       chips.set(agent.id, { item, title, status, focus });
