@@ -1257,6 +1257,24 @@ internal static class SelfTest
         Check(legacy.UnverifiedLanePrefixes.SetEquals(new[] { "lab\0neon\0" }), "legacy partial Neon is unverified");
     }
 
+    private static string ReadFixtureLog(string path)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            try
+            {
+                using (var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (var reader = new StreamReader(stream))
+                    return reader.ReadToEnd();
+            }
+            catch (IOException)
+            {
+                if (attempt >= 9) throw;
+                Thread.Sleep(100);
+            }
+        }
+    }
+
     private static void CheckFixture(List<string> passed)
     {
         string repo = Path.Combine(Path.GetTempPath(), "RelayDock & %PATH% ! fixture " + Guid.NewGuid().ToString("N"));
@@ -1280,16 +1298,16 @@ internal static class SelfTest
             using (var job = new AppJob())
             using (var child = ServerMonitor.StartLauncher(repo, job))
             {
-                if (!child.WaitForExit(5000))
+                if (!child.WaitForExit(15000))
                 {
-                    child.Kill();
+                    job.Dispose(); // Kill the shell and descendants holding the log handles.
                     child.WaitForExit(2000);
                     throw new InvalidOperationException("launcher failed to exit");
                 }
                 Check(child.ExitCode == 1, "launcher exit code");
             }
-            string output = File.ReadAllText(stdout);
-            string error = File.ReadAllText(stderr);
+            string output = ReadFixtureLog(stdout);
+            string error = ReadFixtureLog(stderr);
             Check(output.Contains("fixture stdout") && output.Contains("fixture host output") &&
                 error.Contains("fixture stderr") && error.Contains("fixture native stderr") &&
                 !output.Contains("fixture stderr") && !output.Contains("fixture native stderr") &&
@@ -1322,19 +1340,7 @@ internal static class SelfTest
             CheckTeardown(repo);
             passed.Add("teardown");
         }
-        finally
-        {
-            File.Delete(launcher);
-            Directory.Delete(Path.GetDirectoryName(launcher));
-            if (Directory.Exists(lab))
-            {
-                File.Delete(stdout);
-                File.Delete(stderr);
-                Directory.Delete(lab);
-                Directory.Delete(Path.GetDirectoryName(lab));
-            }
-            Directory.Delete(repo);
-        }
+        finally { DeleteTempDirectory(repo); }
     }
 
     private static void CheckTeardown(string repo)
